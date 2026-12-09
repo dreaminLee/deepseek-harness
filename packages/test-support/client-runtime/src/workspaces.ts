@@ -155,6 +155,27 @@ export class TestWorkspaces implements IWorkspaces {
   }
 
   /**
+   * Delete a session (recorded). The default mirrors the production face's
+   * observable effect: the id leaves every account and both global sets.
+   * @param sessionId - session to delete.
+   * @returns every removed identity.
+   */
+  async deleteSession(sessionId: SessionId): Promise<readonly SessionId[]> {
+    this.calls.push({ method: 'deleteSession', args: [sessionId] })
+    const stub = this.stubs.get('deleteSession')
+    if (stub !== undefined) return await (stub(sessionId) as Promise<readonly SessionId[]>)
+    const removed = [sessionId]
+    await this.update((draft) => {
+      draft.items = draft.items.map(item => item.sessionIds.includes(sessionId)
+        ? { ...item, sessionIds: item.sessionIds.filter(id => id !== sessionId) }
+        : item)
+      draft.archivedSessionIds = draft.archivedSessionIds.filter(id => id !== sessionId)
+      draft.pinnedSessionIds = draft.pinnedSessionIds.filter(id => id !== sessionId)
+    })
+    return removed
+  }
+
+  /**
    * Unarchive a session (recorded). The default mirrors the production face's
    * observable effect: the id leaves the list state's archive set.
    * @param sessionId - session to unarchive.
