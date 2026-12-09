@@ -36,6 +36,19 @@ export class SessionAlreadyOwnedError extends Error {
   }
 }
 
+/**
+ * `delete` found the session still open through one or more handles owned by
+ * this backend instance. Deletion requires the session's readers and writers to
+ * be closed first, so no handle can keep serving a log that no longer exists.
+ */
+export class SessionInUseError extends Error {
+  /** @param sessionId - the still-open durable Session identity. */
+  constructor(readonly sessionId: SessionId) {
+    super(`session "${sessionId}" is still open; close every handle before deleting it`)
+    this.name = 'SessionInUseError'
+  }
+}
+
 /** A mutation (`append`/`flush`) was called on a read handle. */
 export class SessionReadOnlyError extends Error {
   /**

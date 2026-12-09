@@ -9,7 +9,7 @@ English | [中文](README.zh.md)
 
 ## Summary
 
-This package lets applications persist and resume session event logs through a backend-independent API. Readers can create, open, inspect, list, append to, read, flush, and close stored sessions while preserving contiguous append-only history. A completed flush is the durability barrier; readers never receive torn tails or invalid records, and only one writer per session is allowed within a backend instance. Use the shipped [JSONL backend](../session-persistence-jsonl/README.md) for one compressed log per session, or implement another backend with the same observable guarantees.
+This package lets applications persist and resume session event logs through a backend-independent API. Readers can create, open, inspect, list, append to, read, flush, close, and delete stored sessions while preserving contiguous append-only history. A completed flush is the durability barrier; readers never receive torn tails or invalid records, and only one writer per session is allowed within a backend instance. Deleting a whole session removes its identity and reachable log. Use the shipped [JSONL backend](../session-persistence-jsonl/README.md) for one compressed log per session, or implement another backend with the same observable guarantees.
 
 ## Table of Contents
 
@@ -33,7 +33,7 @@ Shipped profiles use the [JSONL](../session-persistence-jsonl/README.md) backend
 
 ### What the service provides
 
-With a backend mounted, five service methods address stored sessions:
+With a backend mounted, six service methods address stored sessions:
 
 ```text
 const handle = await ctx.sessionPersistence.create(header)     // store a new session, take write ownership
@@ -42,9 +42,12 @@ const reader = await ctx.sessionPersistence.open(id, 'read')   // observe withou
 const snap = await ctx.sessionPersistence.stat(id)             // header + revision (+ eventCount / sizeBytes) without a log read
 const all = await ctx.sessionPersistence.list()                // one snapshot per visible stored session
 await ctx.sessionPersistence.flush()                           // backend-wide durability barrier over every active write handle
+await ctx.sessionPersistence.delete(id)                        // permanently remove one stored session
 ```
 
 Service-level `flush()` drains every active write handle's routed events and materializes its session, exactly as each handle's own `flush` would; failures aggregate per session as an `AggregateError` without abandoning the sweep, and a handle closed mid-sweep counts as flushed because close itself drains durably.
+
+`delete(id)` removes one stored session's identity and reachable log. It claims the same in-process write ownership and cross-process lease as a write open, refuses with `SessionInUseError` while this backend instance still holds a handle for the id, and never decodes the log, so a damaged or unsupported artifact stays deletable. A resolved delete is the deletion barrier, and the visible outcome is authoritative: `stat` returns `undefined`, `list` omits the session, and `open` rejects with `SessionPersistenceNotFoundError` in this and every other process, while a read already in flight returns a committed prefix or that not-found error and never a corruption error. Retrying a committed deletion resolves `false`, an id that never existed resolves `false`, and re-creating a deleted id is legal but must never reuse the deleted revision. What a backend does with the bytes is backend-owned: removing them, or keeping unreachable rows until an out-of-band compaction, both satisfy the seam.
 
 `create(header, { source, inheritedEventCount })` durably stores the complete fork history before returning the writer. `source.events` runs from seq 0: the parent's stored prefix through the exclusive `source.endSeq`, then the child's events; when `header.isSeeded` is true, they contain the inherited marker at `inheritedEventCount`. A backend that shares the prefix requires the parent to exist with at least `endSeq` persisted events and writes only the remainder; a copying backend writes all of them. Later parent appends do not change the child. See [`SessionPersistenceCreateOptions`](src/index.ts) for the source fields and creation failures.
 
@@ -152,7 +155,7 @@ These limits define where the seam's guarantees stop. They are current package c
 - **The seam guarantees write ownership only within one backend instance** — cross-process exclusion is provider-specific. The shipped JSONL provider adds a kernel-backed lease across instances and processes; another provider must document an equivalent guarantee or require deployments to prevent concurrent writers.
 - **A backend plugin reload under live sessions fails their writers loudly** — a reloaded backend cannot serve handles the old instance issued; writes fail until the sessions restart, and nothing silently re-adopts the logs.
 - **Only handle-acquired sessions persist** — a Session's data must own a backend write handle; detached construction and `session/flush` alone store nothing, and agent-loop is the production acquisition point, while tests seed storage through `create`/`append`/`close`.
-- **No deletion or retention API** — pruning stored sessions is out-of-band backend maintenance.
+- **Deletion removes whole sessions only** — `delete` never removes part of a history, and a backend that shares storage between forked sessions may keep unreachable rows until an out-of-band compaction.
 - **`list()` is unpaginated and unfiltered** — it returns every stored session's snapshot; fine for local stores, unindexed at scale.
 - **Synthetic closers are the only crash story** — resume appends `interruptedTurnClosers` through the write handle; there is no partial-turn resume that continues an interrupted turn instead of closing it.
 

@@ -9,7 +9,7 @@ kind: "package-reference"
 
 ## 概述
 
-本包让应用通过后端无关的 API 持久存储并恢复会话事件日志。读者可以创建、打开、检查、列出、追加、读取、刷新和关闭已存储会话，同时保持连续且仅追加的历史记录。只有完成 flush 才构成持久性屏障；读取方不会收到撕裂尾部或无效记录，并且每个后端实例内每个会话只允许一个写入方。若希望每个会话使用一份压缩日志，可选用随产品交付的 [JSONL 后端](../session-persistence-jsonl/README.zh.md)；也可以实现具备相同可观察保证的其他后端。
+本包让应用通过后端无关的 API 持久存储并恢复会话事件日志。读者可以创建、打开、检查、列出、追加、读取、刷新、关闭和删除已存储会话，同时保持连续且仅追加的历史记录。只有完成 flush 才构成持久性屏障；读取方不会收到撕裂尾部或无效记录，并且每个后端实例内每个会话只允许一个写入方。删除整个会话会移除它的身份与可达日志；与其他会话共享、由后端保留的字节可能保留到该后端回收为止。若希望每个会话使用一份压缩日志，可选用随产品交付的 [JSONL 后端](../session-persistence-jsonl/README.zh.md)；也可以实现具备相同可观察保证的其他后端。
 
 ## 目录
 
@@ -33,7 +33,7 @@ kind: "package-reference"
 
 ### 服务提供什么
 
-挂载后端后，五个服务方法寻址已存储会话：
+挂载后端后，六个服务方法寻址已存储会话：
 
 ```text
 const handle = await ctx.sessionPersistence.create(header)     // store a new session, take write ownership
@@ -42,9 +42,12 @@ const reader = await ctx.sessionPersistence.open(id, 'read')   // observe withou
 const snap = await ctx.sessionPersistence.stat(id)             // header + revision (+ eventCount / sizeBytes) without a log read
 const all = await ctx.sessionPersistence.list()                // one snapshot per visible stored session
 await ctx.sessionPersistence.flush()                           // backend-wide durability barrier over every active write handle
+await ctx.sessionPersistence.delete(id)                        // permanently remove one stored session
 ```
 
 服务级 `flush()` 排空每个活跃写句柄已路由的事件并把其会话实体化，效果与各句柄自己的 `flush` 完全相同；失败按会话聚合为一个 `AggregateError` 而不中途放弃清扫，清扫途中被关闭的句柄视同已 flush，因为 close 本身会持久排空。
+
+`delete(id)` 移除一个已存储会话的身份与可达日志。它与写模式 open 一样取得进程内写所有权与跨进程租约，在本后端实例仍持有该 id 的句柄时以 `SessionInUseError` 拒绝；它从不解码日志，因此损坏或不受支持的产物仍然可删。完成的 delete 就是删除屏障，可见结果具有权威性：`stat` 返回 `undefined`，`list` 不再包含该会话，`open` 在本进程和其他所有进程中都抛出 `SessionPersistenceNotFoundError`；已经进行中的读取只会返回已提交前缀或该不存在错误，绝不会返回损坏错误。重复删除已删除的会话返回 `false`，从未存在过的 id 也返回 `false`；重新创建已删除的 id 是合法的，但绝不能复用被删会话的 revision。字节如何处置由后端决定：立即移除，或保留不可达行直到带外压缩，都符合本 seam 的约定。
 
 `create(header, { source, inheritedEventCount })` 持久保存完整的 fork 历史后才返回写句柄。`source.events` 从 seq 0 起：截至不包含末端位置的 `source.endSeq` 的父会话已存储前缀，其后是子会话事件；`header.isSeeded` 为 true 时，这些事件在 `inheritedEventCount` 处包含继承标记。共享前缀的后端要求父会话存在且至少持久化了 `endSeq` 个事件，并只写入其余部分；复制的后端写入全部事件。父会话后续追加不会改变子会话。来源字段和创建失败见 [`SessionPersistenceCreateOptions`](src/index.ts)。
 
@@ -152,7 +155,7 @@ seam 不添加提示词或 schema。恢复会将已存储的表层事件还原�
 - **seam 只保证单个后端实例内的写所有权**——跨进程排他由具体提供方负责。随产品交付的 JSONL 提供方通过内核锁在不同实例和进程之间提供租约；其他提供方必须记录等效保证，或要求部署方阻止并发写入。
 - **在有活跃会话时重载后端插件会使其写入器明确报错**——重载后的后端无法服务旧实例签发的句柄；写入会持续失败直到会话重启，没有任何机制静默重新接管日志。
 - **只有通过句柄获取的会话才会持久化**——Session 的数据必须拥有后端写句柄；脱离 Store 的构造与 `session/flush` 本身不存储任何内容，agent-loop 是生产环境的获取点，测试通过 `create`/`append`/`close` 写入初始存储数据。
-- **无删除或保留接口**——剪枝已存储会话属于带外后端维护。
+- **删除只能针对整个会话**——`delete` 从不移除历史的一部分；在 fork 会话之间共享存储的后端可能保留不可达行，直到带外压缩。
 - **`list()` 无分页且无过滤**——它返回每个已存储会话的快照；适合本地存储，大规模时无索引。
 - **合成 closer 是唯一崩溃方案**——恢复通过写句柄追加 `interruptedTurnClosers`；没有继续中断轮次而不先关闭它的部分轮次恢复。
 

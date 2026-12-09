@@ -10,6 +10,9 @@ import { scheduler } from 'node:timers/promises'
 import { SESSION_FORMAT_VERSION, SessionLogOffset, SessionSeq, type SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionEvent, SessionHeader } from '@deepseek-ai/dsh-session'
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence'
+import {
+  SessionAlreadyOwnedError, SessionPersistenceNotFoundError,
+} from '@deepseek-ai/dsh-session-persistence'
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl'
 import {
   assertNoRetiredHeaderFields, encodeSegment, eventLines, generationLogFilename, generationLogPath,
@@ -832,19 +835,21 @@ describe('JsonlSessionPersistence: immutable format generations', () => {
 
   it('resolves absent, current, and historical current-generation paths', async () => {
     const persistence = ctx.sessionPersistence as SessionPersistence & JsonlHandleStorage
-    expect(await persistence.resolveCurrentLog(brandString<SessionId>('missing-generation'))).toBeUndefined()
+    await expect(persistence.resolveCurrentLog(brandString<SessionId>('missing-generation')))
+      .resolves.toEqual({ kind: 'absent' })
 
     const current = meta('resolved-current', '/work')
     const currentHandle = await ctx.sessionPersistence.create(current)
     await currentHandle.flush()
     await currentHandle.close()
-    await expect(persistence.resolveCurrentLog(current.id)).resolves.toBe(rawLogPath(root, current.cwd, current.id))
+    await expect(persistence.resolveCurrentLog(current.id))
+      .resolves.toEqual({ kind: 'current', path: rawLogPath(root, current.cwd, current.id) })
 
     const historical = meta('resolved-historical', '/work')
     const sourcePath = historicalLogPath(root, historical.cwd, historical.id)
     await mkdir(dirname(sourcePath), { recursive: true })
     await writeFile(sourcePath, `${JSON.stringify(releasedV0Header(historical))}\n`)
-    await expect(persistence.resolveCurrentLog(historical.id)).resolves.toBeUndefined()
+    await expect(persistence.resolveCurrentLog(historical.id)).resolves.toEqual({ kind: 'historical' })
 
     const future = meta('resolved-future', '/work')
     const futurePath = generationLogPath(root, future.cwd, future.id, SESSION_FORMAT_VERSION + 1, 'none')
@@ -1097,7 +1102,8 @@ describe('JsonlSessionPersistence: immutable format generations', () => {
     await writeFile(sourcePath, `${JSON.stringify(releasedV0Header(header))}\n`)
     const persistence = ctx.sessionPersistence as SessionPersistence & JsonlHandleStorage
 
-    await expect(persistence.resolveCurrentLog(header.id, new AbortController().signal)).resolves.toBeUndefined()
+    await expect(persistence.resolveCurrentLog(header.id, new AbortController().signal))
+      .resolves.toEqual({ kind: 'historical' })
     expect(await readFile(sourcePath, 'utf8')).toBe(`${JSON.stringify(releasedV0Header(header))}\n`)
     await expect(readFile(currentPath)).rejects.toMatchObject({ code: 'ENOENT' })
   })
@@ -2907,6 +2913,132 @@ describe('JsonlSessionPersistence: edge cases', () => {
     const events: SessionEvent[] = [{ type: 'user/message', seq: SessionSeq(0), time: 1, data, surfaceOp: 'append' }]
     await writeLog(ctx.sessionPersistence, m, events)
     expect((await readAll(ctx.sessionPersistence, m.id)).events).toEqual(events)
+  })
+})
+
+describe('JsonlSessionPersistence: deletion', () => {
+  let ctx: Context
+  beforeEach(async () => {
+    root = await freshRoot()
+    ctx = new Context()
+    await ctx.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+  })
+  afterEach(async () => { await ctx.fiber.dispose() })
+
+  it('removes the whole session directory, including staging leftovers', async () => {
+    const m = meta('delete-all-files', '/work')
+    await writeLog(ctx.sessionPersistence, m, oneTurnLog())
+    const dir = sessionDir(root, m.cwd, m.id)
+    await writeFile(join(dir, 'session.migration.deadbeef.tmp'), 'leftover')
+
+    await expect(ctx.sessionPersistence.delete(m.id)).resolves.toBe(true)
+    await expect(stat(dir)).rejects.toMatchObject({ code: 'ENOENT' })
+    expect(await ctx.sessionPersistence.list()).toEqual([])
+  })
+
+  it('never selects a leftover tombstone and retires it on a later listing', async () => {
+    const m = meta('delete-tombstone', '/work')
+    await writeLog(ctx.sessionPersistence, m, oneTurnLog())
+    const tombstone = join(projectDir(root, m.cwd), '.dsh-deleted-11111111-1111-4111-8111-111111111111')
+    await mkdir(tombstone, { recursive: true })
+    await writeFile(join(tombstone, '.dsh-tombstone'), 'delete-tombstone')
+    await writeFile(
+      join(tombstone, generationLogFilename(SESSION_FORMAT_VERSION, 'none')),
+      await readFile(rawLogPath(root, m.cwd, m.id)),
+    )
+
+    // The tombstone carries a readable copy of the log, yet only the live
+    // directory may answer for this id.
+    expect((await ctx.sessionPersistence.list()).map(row => row.header.id)).toEqual([m.id])
+    await expect.poll(async () => {
+      try {
+        await stat(tombstone)
+        return 'present'
+      } catch {
+        return 'absent'
+      }
+    }, { timeout: 2000 }).toBe('absent')
+  })
+
+  it('refuses to create a Session whose id names a deletion tombstone', async () => {
+    // The id becomes the directory name, and the prefix is how listings find
+    // tombstones: minting one would hide the Session and let the sweep remove it.
+    await expect(ctx.sessionPersistence.create(meta('.dsh-deleted-crafted', '/work')))
+      .rejects.toMatchObject({ code: 'SESSION_ID_RESERVED' })
+    await expect(ctx.sessionPersistence.create(meta('normal-id', '/work'))).resolves.toBeDefined()
+  })
+
+  it('keeps a prefixed directory without the marker as a Session and never sweeps it', async () => {
+    const m = meta('prefixed-live', '/work')
+    await writeLog(ctx.sessionPersistence, m, oneTurnLog())
+    // Simulate a directory that predates the reserved-id guard: a session whose
+    // own header carries the reserved id, with no tombstone marker.
+    const id = brandString<SessionId>('.dsh-deleted-11111111-1111-4111-8111-111111111111')
+    const [firstLine, ...rest] = (await readFile(rawLogPath(root, m.cwd, m.id), 'utf8')).split('\n')
+    const headerLine = firstLine ?? ''
+    const events = rest
+    const header = { ...JSON.parse(headerLine) as Record<string, unknown>, id }
+    const crafted = sessionDir(root, m.cwd, id)
+    await mkdir(crafted, { recursive: true })
+    await writeFile(
+      join(crafted, generationLogFilename(SESSION_FORMAT_VERSION, 'none')),
+      [JSON.stringify(header), ...events].join('\n'),
+    )
+    // The crafted directory replaces the original, so only it is stored.
+    await rm(sessionDir(root, m.cwd, m.id), { recursive: true, force: true })
+
+    expect((await ctx.sessionPersistence.list()).map(row => row.header.id)).toEqual([id])
+    // It never entered the tombstone set, so even an explicit sweep leaves it.
+    await expect((ctx.sessionPersistence as JsonlSessionPersistence.JsonlSessionPersistence).sweepTombstones()).resolves.toBe(0)
+    await expect(stat(crafted)).resolves.toBeTruthy()
+  })
+
+  it('refuses while another instance holds the write lease', async () => {
+    const m = meta('delete-leased', '/work')
+    await writeLog(ctx.sessionPersistence, m, oneTurnLog())
+    const other = new Context()
+    try {
+      await other.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+      const writer = await other.sessionPersistence.open(m.id, 'write')
+      await expect(ctx.sessionPersistence.delete(m.id)).rejects.toBeInstanceOf(SessionAlreadyOwnedError)
+      await writer.close()
+      await expect(ctx.sessionPersistence.delete(m.id)).resolves.toBe(true)
+    } finally {
+      await other.fiber.dispose()
+    }
+  })
+
+  it('stops serving a prepared historical snapshot after another instance deletes it', async () => {
+    const header = meta('delete-historical-read', '/work')
+    const sourcePath = historicalLogPath(root, header.cwd, header.id)
+    await mkdir(dirname(sourcePath), { recursive: true })
+    await writeFile(sourcePath, `${JSON.stringify(releasedV0Header(header))}\n`)
+
+    const reader = await ctx.sessionPersistence.open(header.id, 'read')
+    try {
+      expect((await reader.read()).events).toEqual([])
+      const other = new Context()
+      try {
+        await other.plugin(JsonlSessionPersistence, { root, compression: 'none' })
+        await expect(other.sessionPersistence.delete(header.id)).resolves.toBe(true)
+      } finally {
+        await other.fiber.dispose()
+      }
+      // The retained snapshot must not outlive the session it was prepared from.
+      await expect(reader.read()).rejects.toBeInstanceOf(SessionPersistenceNotFoundError)
+    } finally {
+      await reader.close()
+    }
+  })
+
+  it('deletes a damaged artifact without decoding it', async () => {
+    const m = meta('delete-corrupt', '/work')
+    await writeLog(ctx.sessionPersistence, m, oneTurnLog())
+    await writeFile(rawLogPath(root, m.cwd, m.id), 'not a session log\n')
+
+    await expect(ctx.sessionPersistence.open(m.id, 'read')).rejects.toThrow()
+    await expect(ctx.sessionPersistence.delete(m.id)).resolves.toBe(true)
+    await expect(stat(sessionDir(root, m.cwd, m.id))).rejects.toMatchObject({ code: 'ENOENT' })
   })
 })
 
