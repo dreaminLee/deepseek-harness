@@ -1044,6 +1044,7 @@ it('covers SqliteSessionPersistence default 30-day archiving, warning logs, and 
   onTestFinished(() => { warn.mockRestore() })
 
   const persistence = new SqliteSessionPersistence(ctx, ctx, { root, coldAfterDays: 0 }, {
+    delete: async () => false,
     hasStoredJsonl: async () => false, list: async () => [], stat: async () => undefined,
     prepare: async () => { throw new Error('no legacy history') },
   })
@@ -1061,6 +1062,7 @@ it('covers SqliteSessionPersistence default 30-day archiving, warning logs, and 
   onTestFinished(() => ctx2.fiber.dispose())
   const warn2 = vi.spyOn(ctx2.logger, 'warn').mockImplementation(() => {})
   const persistence2 = new SqliteSessionPersistence(ctx2, ctx2, { root }, {
+    delete: async () => false,
     hasStoredJsonl: async () => false, list: async () => [], stat: async () => undefined,
     prepare: async () => { throw new Error('no legacy history') },
   })

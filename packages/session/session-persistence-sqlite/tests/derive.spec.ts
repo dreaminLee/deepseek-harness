@@ -516,6 +516,7 @@ describe('provider reports', () => {
     const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
     onTestFinished(() => { warn.mockRestore() })
     const persistence = new SqliteSessionPersistence(ctx, ctx, { root: directory }, {
+      delete: async () => false,
       hasStoredJsonl: async () => false, list: async () => [], stat: async () => undefined,
       prepare: async () => { throw new Error('no legacy history') },
     })

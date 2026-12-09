@@ -15,7 +15,7 @@ import { SESSION_FORMAT_VERSION, KNOWN_SESSION_EVENT_TYPES, SessionLogOffset, Se
 import type { SessionEvent, SessionHeader, SessionId } from '@deepseek-ai/dsh-session'
 import {
   SESSION_FORK_INHERITED_COUNT_MISMATCH, assertContiguous, checkForkSource, materializeAppendBatch, validateStoredEvents,
-  SessionAlreadyExistsError,
+  SessionAlreadyExistsError, SessionInUseError,
   SessionAlreadyOwnedError, SessionFormatUnsupportedError, SessionHandleClosedError, SessionPersistenceCorruptionError,
   SessionPersistenceNotFoundError, SessionPersistenceRevision, SessionReadOnlyError,
   sessionFormatVersionRefusal } from '@deepseek-ai/dsh-session-persistence'
@@ -1009,6 +1009,105 @@ export class SqliteStore {
         throw error
       }
     }
+  }
+
+  /**
+   * Remove one Session's database identity.
+   *
+   * Segment, path, event, and derived rows stay: forks may share them and the
+   * append-only triggers refuse their deletion, so this backend reclaims no
+   * bytes. The caller owns the write lease.
+   * @param id - the stored Session to remove.
+   * @param signal - optional cancellation observed before the transaction.
+   * @returns whether a stored row was removed.
+   * @throws {SessionAlreadyOwnedError} while a writer or pending create owns it.
+   * @throws {SessionInUseError} while this store still serves a handle for it.
+   */
+  async remove(id: SessionId, signal?: AbortSignal): Promise<boolean> {
+    this.check(); signal?.throwIfAborted()
+    this.assertRemovable(id)
+    if (!await this.exists()) return false
+    const db = await this.database()
+    this.check(); signal?.throwIfAborted()
+    const row = this.row(db, id)
+    if (row === undefined) return false
+    // A damaged header must not make the Session undeletable: the identity row
+    // is enough to remove it, and the database-wide lease still excludes other
+    // writers of the same id.
+    let header: SessionHeader | undefined
+    try {
+      header = this.parseHeader(id, row.header)
+    } catch {
+      header = undefined
+    }
+    const lease = header === undefined
+      ? await this.acquireDatabaseLease(id)
+      : await this.acquireWriteLease(header, false)
+    try {
+      // The locator is only needed to unlink the archive file; the row itself is
+      // dropped by id so a damaged locator cannot block the deletion.
+      let locator: z.infer<typeof archiveRow> | undefined
+      try {
+        locator = this.coldRow(db, id)
+      } catch {
+        /* v8 ignore next -- a damaged locator is still dropped by session identity. */
+        locator = undefined
+      }
+      signal?.throwIfAborted()
+      const removed = await this.commit(db, () => {
+        this.check(); signal?.throwIfAborted()
+        this.statement(db, 'cold/forget-session').run(id)
+        const result = this.statement(db, 'store/delete-session').run(id)
+        return Number(result.changes) > 0
+      })
+      this.chains.delete(id)
+      // The archive file is unlinked only after the commit: a crash before it
+      // leaves an orphan archive, which the provider already tolerates.
+      if (removed && locator !== undefined) await this.removeArchive(locator.archive)
+      return removed
+    } finally {
+      await lease.release()
+    }
+  }
+
+  /**
+   * Refuse while this store still serves the Session, before any destructive
+   * step runs. No lease is taken: the caller deletes the retained JSONL source
+   * under that backend's own artifact lease first, then `remove` takes both
+   * leases for the row itself.
+   * @param id - the Session about to be deleted.
+   * @throws {SessionAlreadyOwnedError} while a writer or pending create owns it.
+   * @throws {SessionInUseError} while a handle or warm read still serves it.
+   */
+  assertRemovable(id: SessionId): void {
+    this.check()
+    if (this.writers.has(id) || this.pendingCreates.has(id) || this.creating.has(id)) {
+      throw new SessionAlreadyOwnedError(id)
+    }
+    for (const handle of this.handles) if (handle.id === id) throw new SessionInUseError(id)
+    /* v8 ignore next -- a warm read in flight is a transient internal state, not an ownership grant. */
+    if (this.warming.has(id)) throw new SessionInUseError(id)
+  }
+
+  /**
+   * Whether one Session's identity row exists, without decoding its header.
+   * @param id - the Session to probe.
+   * @returns true when a row (or an unmaterialized create) owns the identity.
+   */
+  async hasRow(id: SessionId): Promise<boolean> {
+    this.check()
+    if (this.pendingCreates.has(id)) return true
+    if (!await this.exists()) return false
+    return this.row(await this.database(), id) !== undefined
+  }
+
+  /** Hold only the database-wide Session ownership, for a row whose header cannot be decoded. */
+  private async acquireDatabaseLease(id: SessionId): Promise<{ release(): Promise<void> }> {
+    await this.database()
+    const database = await realpath(this.path)
+    const directory = join(`${database}.session-locks`, createHash('sha256').update(id).digest('hex'))
+    const shared = await SessionWriteLease.acquire(directory, id)
+    return { release: () => shared.release() }
   }
 
   /**

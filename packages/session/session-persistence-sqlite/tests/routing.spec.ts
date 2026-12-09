@@ -56,6 +56,7 @@ vi.mock('../src/win32.ts', async (importOriginal) => {
 class Adapter extends SqliteSessionPersistence {
   constructor(ctx: Context, root: string) {
     super(ctx, ctx, { root }, {
+      async delete() { return false },
       async prepare() { throw new Error('legacy preparation') },
       async stat() { return undefined },
       async list() { return [] },
