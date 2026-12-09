@@ -97,6 +97,11 @@
     - id: workspace
       name: '@deepseek-ai/dsh-workspace'
 
+    # Session deletion: releases the idle runtime, then removes the stored log
+    # and the Workspace accounting. Mounted beside the registry it cleans up.
+    - id: session-deletion
+      name: '@deepseek-ai/dsh-workspace/deletion'
+
     - id: session-reference
       name: '@deepseek-ai/dsh-session-reference'
 
