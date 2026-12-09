@@ -49,8 +49,8 @@ export interface JsonlHandleStorage {
   persistHeader(header: SessionHeader, inheritedEventCount: SessionLogOffset): Promise<void>
   /** Truncate a torn physical tail before the first new append lands. */
   truncateTornTail(header: SessionHeader, truncateTo: number): Promise<void>
-  /** Resolve the current-generation artifact path, or `undefined` when absent. */
-  resolveCurrentLog(id: SessionId, signal?: AbortSignal): Promise<string | undefined>
+  /** Resolve where the session's selected generation is, by kind. */
+  resolveCurrentLog(id: SessionId, signal?: AbortSignal): Promise<CurrentLogResolution>
   /** Read and validate the stored log at `path`, including its established event aliasing state. */
   readStoredLog(path: string, expectedId: SessionId, signal?: AbortSignal): Promise<SessionHandleReadResult>
   /** Whether the id is still a created-but-unmaterialized session here. */
@@ -60,6 +60,19 @@ export interface JsonlHandleStorage {
   /** Drop the handle's bookkeeping on close. */
   releaseHandle(handle: JsonlSessionHandle, materialized: boolean): void
 }
+
+/**
+ * Where a session's log currently lives, as one directory scan reports it:
+ * `current` names the selected current-format artifact, `historical` means the
+ * session exists but only as a migration-required generation, and `absent`
+ * means no artifact was found. A handle must distinguish the last two: a
+ * deleted session is absent, while a historical one is still readable from a
+ * prepared snapshot.
+ */
+export type CurrentLogResolution =
+  | { readonly kind: 'current'; readonly path: string }
+  | { readonly kind: 'historical' }
+  | { readonly kind: 'absent' }
 
 /** Mutable per-handle log state; a write handle is its session's single mutator. */
 export interface StorageHandleState {
@@ -136,20 +149,24 @@ export class JsonlSessionHandle implements SessionHandle {
       if (this.access === 'write') {
         result = this.readPrimed(primed, offset, length)
       } else {
-        const currentPath = await this.storage.resolveCurrentLog(this.id, options?.signal)
-        if (currentPath === undefined) {
+        const resolved = await this.storage.resolveCurrentLog(this.id, options?.signal)
+        // A prepared historical snapshot outlives its source only while the
+        // session exists; absence means the log was deleted, so the retained
+        // snapshot must not keep answering reads.
+        if (resolved.kind === 'absent') throw new SessionPersistenceNotFoundError(this.id)
+        if (resolved.kind === 'historical') {
           result = this.readPrimed(primed, offset, length)
         } else {
           this.state.primed = undefined
-          result = await this.readCurrent(currentPath, offset, length, options?.signal)
+          result = await this.readCurrent(resolved.path, offset, length, options?.signal)
         }
       }
     } else if (this.access === 'write' && !this.state.materialized) {
       result = { eventState: 'detached', events: [] }
     } else {
-      const currentPath = await this.storage.resolveCurrentLog(this.id, options?.signal)
-      if (currentPath !== undefined) {
-        result = await this.readCurrent(currentPath, offset, length, options?.signal)
+      const resolved = await this.storage.resolveCurrentLog(this.id, options?.signal)
+      if (resolved.kind === 'current') {
+        result = await this.readCurrent(resolved.path, offset, length, options?.signal)
       } else if (this.storage.hasPendingSession(this.id)) {
         result = { eventState: 'detached', events: [] }
       } else {
