@@ -45,16 +45,19 @@ import type {} from '@deepseek-ai/dsh-client-ui-session/client'
 // Type-only: pulls the useSessionStatus root standard-hook merge.
 import type {} from '@deepseek-ai/dsh-client-ui-session-status/client'
 import {
-  type ArchiveSessionInjected, type DirectoryFlowSlotName, type ForkSessionInjected, menuOpenStateFactory, type PinSessionInjected,
+  type ArchiveSessionInjected, type DeleteSessionInjected, type DirectoryFlowSlotName, type ForkSessionInjected,
+  menuOpenStateFactory, type PinSessionInjected,
   type SessionArchiveConfirmInjected, type SessionArchiveConfirmRequest,
+  type SessionDeleteDialogInjected, type SessionDeleteDialogRequest,
   type RenameSessionInjected, type RowToast, type RowToastInjected, type RowToastState, type SessionRenameDialogInjected,
   type WorkspaceActionRequest, type SessionIdInjected, type WorkspaceBrowserInjected, type WorkspacePickerInjected,
 } from './contract/slots.ts'
 import { createWorkspaceShortcutControls, installWorkspaceShortcuts } from './shortcuts.ts'
-import { UiWorkspaceService } from './navigation.ts'
+import { deletedSessionsOfPartialDeletion, UiWorkspaceService } from './navigation.ts'
 import { createWorkspaceViewStore } from './stores.ts'
 import { WorkspaceBrowser } from './rows/WorkspaceBrowser.tsx'
 import { ArchiveSessionRowButton, SessionArchiveConfirmDialog } from './session-actions/ArchiveSession.tsx'
+import { SessionDeleteDialog } from './session-actions/DeleteSession.tsx'
 import { derive } from './session-actions/derived.ts'
 import { registerSessionMenus } from './session-actions/context-menus.tsx'
 import { PinSessionRowButton } from './session-actions/PinSession.tsx'
@@ -220,6 +223,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
   // its bound hook.
   const renameRequest = derive(shortcutControls.state, state => state.renameTarget)
   const archiveRequest = createSnapshotStore<SessionArchiveConfirmRequest | null>(null)
+  const deleteRequest = createSnapshotStore<SessionDeleteDialogRequest | null>(null)
   const requestSessionRename = shortcutControls.rename
   const unarchiveSession = (sessionId: SessionId): void => {
     uiWorkspace.unarchiveSession(sessionId).catch((reason: unknown) => {
@@ -287,6 +291,46 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     stopAndArchiveSession: async (sessionId) => {
       await uiWorkspace.archiveSession(sessionId, { stopActivity: true })
       await archiveNotice(sessionId, 'stoppedAndArchived')
+    },
+  })
+  const deleteInjected = (): DeleteSessionInjected => ({
+    // Deletion is permanent: the row raises a request and the overlay asks
+    // before anything reaches the Host.
+    requestDeleteSession: (sessionId, displayTitle) => {
+      deleteRequest.set({ sessionId, displayTitle, activity: null })
+    },
+  })
+  const deleteDialogInjected = (): SessionDeleteDialogInjected => ({
+    hooks: { deleteRequest },
+    settleSessionDelete: () => { deleteRequest.set(null) },
+    confirmSessionDelete: async (sessionId) => {
+      try {
+        const deleted = await uiWorkspace.deleteSession(sessionId)
+        deleteRequest.set(null)
+        notify({ kind: 'sessionsDeleted', count: deleted.length })
+        return true
+      } catch (reason: unknown) {
+        const activity = activeSessionRefusal(reason)
+        if (activity !== undefined) {
+          // Keep the dialog open and report what still runs: this product never
+          // stops a Session to delete it.
+          const displayTitle = sessions.list.getSnapshot().byId[sessionId]?.displayTitle
+            ?? deleteRequest.getSnapshot()?.displayTitle ?? sessionId
+          deleteRequest.set({ sessionId, displayTitle, activity })
+          return false
+        }
+        const removed = deletedSessionsOfPartialDeletion(reason)
+        if (removed !== undefined) {
+          // Part of the subtree is gone; settling lets the notice name what
+          // happened instead of offering a confirmation that cannot succeed.
+          deleteRequest.set(null)
+          notify({ kind: 'sessionsDeletedPartial', count: removed.length })
+          return true
+        }
+        // Anything else (still in use, storage failure, carrier fault) stays in
+        // the dialog so the user can retry or cancel with the reason on screen.
+        throw reason
+      }
     },
   })
   const forkInjected = (): ForkSessionInjected => ({
@@ -440,7 +484,7 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
   }, SessionMenu))
   registerSessionMenus(ctx, {
     ...pinInjected(), ...archiveInjected(), ...renameInjected(), ...forkInjected(), ...sessionIdInjected(),
-    markSession,
+    ...deleteInjected(), markSession,
   })
   ctx.slots.inject('sidebar.workspaces.session.row.action', function* () {
     yield ctx.slots.register({ name: 'sidebar.workspaces.session.row.action', id: 'archive', order: 100, locale: NS, inject: archiveInjected }, ArchiveSessionRowButton)
@@ -455,6 +499,9 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
     yield ctx.slots.register({
       name: 'shell.overlay', id: 'workspace.session-archive', locale: NS, inject: archiveConfirmInjected,
     }, SessionArchiveConfirmDialog)
+    yield ctx.slots.register({
+      name: 'shell.overlay', id: 'workspace.session-delete', locale: NS, inject: deleteDialogInjected,
+    }, SessionDeleteDialog)
     yield ctx.slots.register({
       name: 'shell.overlay', id: 'workspace.row-toast', inject: rowToastInjected,
       children: { 'workspace.toast': { kind: 'keyed', scope: 'root' } },
@@ -486,7 +533,8 @@ export function apply(ctx: Context, config: SyncedConfig<WorkspaceNavigationConf
  * bundles do not share error-class identity.
  */
 function activeSessionRefusal(reason: unknown): readonly SessionActivity[] | undefined {
-  if (!(reason instanceof Error) || reason.name !== 'WorkspaceArchiveError') return undefined
+  if (!(reason instanceof Error)) return undefined
+  if (reason.name !== 'WorkspaceArchiveError' && reason.name !== 'SessionDeleteError') return undefined
   const { rpcError } = reason as WorkspaceArchiveError
   return rpcError.code === 'workspace/session-active' ? rpcError.details.activity : undefined
 }

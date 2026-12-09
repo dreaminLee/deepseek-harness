@@ -103,6 +103,14 @@ export interface UiWorkspace {
    */
   unarchiveSession(sessionId: SessionId): Promise<void>
   /**
+   * Permanently delete a Session and its subagent descendants, clearing the
+   * selection when the deleted subtree contained it. Refused while the Session
+   * still runs work; nothing is deleted in that case.
+   * @param sessionId - Session requested for deletion.
+   * @returns every removed Session identity.
+   */
+  deleteSession(sessionId: SessionId): Promise<readonly SessionId[]>
+  /**
    * Pin a Session on the Host, then lead it in its accounts' saved orders
    * (its Workspace group or Ungrouped, and the flat list). The order write
    * reads the memberships current at completion, so reorders that landed
@@ -420,6 +428,28 @@ class UiWorkspaceService extends Service implements UiWorkspace {
     if (this.mainReference?.sessionId === sessionId) this.clearMain()
   }
 
+  /**
+   * Delete a Session and its subagent descendants, clearing the selection when
+   * the deleted subtree contained it.
+   * @param sessionId - Session requested for deletion.
+   * @returns every removed identity.
+   */
+  async deleteSession(sessionId: SessionId): Promise<readonly SessionId[]> {
+    try {
+      const deleted = await this.workspaces.deleteSession(sessionId)
+      const current = this.mainReference?.sessionId
+      if (current !== undefined && deleted.includes(current)) this.clearMain()
+      return deleted
+    } catch (error: unknown) {
+      // A partial deletion removed the target's descendants but not the target:
+      // the main view still has to leave a Session that is already gone.
+      const removed = deletedSessionsOfPartialDeletion(error)
+      const current = this.mainReference?.sessionId
+      if (removed !== undefined && current !== undefined && removed.includes(current)) this.clearMain()
+      throw error
+    }
+  }
+
   async unarchiveSession(sessionId: SessionId): Promise<void> {
     await this.workspaces.unarchiveSession(sessionId)
   }
@@ -642,3 +672,22 @@ function recentWorkspace(
 }
 
 export { UiWorkspaceService }
+
+/**
+ * Session identities a partial deletion already removed from the Host.
+ * @param reason - the rejection from the Workspace service.
+ * @returns the removed identities, or undefined for every other failure.
+ */
+export function deletedSessionsOfPartialDeletion(reason: unknown): readonly SessionId[] | undefined {
+  // The client bundle cannot import the Host API's error class as a value
+  // (cross-plugin value imports are forbidden), so the wire shape is checked
+  // structurally: the controller's error carries the Remote failure.
+  if (!(reason instanceof Error) || !('rpcError' in reason)) return undefined
+  const rpcError = (reason as Error & { rpcError?: { code?: unknown; details?: unknown } }).rpcError
+  if (rpcError?.code !== 'session/delete-partial') return undefined
+  const details = rpcError.details
+  const ids = typeof details === 'object' && details !== null && 'deletedSessionIds' in details
+    ? (details as { deletedSessionIds?: unknown }).deletedSessionIds
+    : undefined
+  return Array.isArray(ids) ? ids.filter((id): id is SessionId => typeof id === 'string') : undefined
+}

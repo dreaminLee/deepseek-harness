@@ -25,11 +25,13 @@ import { en as commonEn } from '@deepseek-ai/dsh-client-locale/src/locales/en.ts
 import { zh as commonZh } from '@deepseek-ai/dsh-client-locale/src/locales/zh.ts'
 import type {
   RowToast, RowToastState, SessionArchiveConfirmInjected, SessionArchiveConfirmRequest,
+  SessionDeleteDialogInjected, SessionDeleteDialogRequest,
   SessionRenameDialogInjected, SessionRenameTarget,
 } from '../src/client/contract/slots.ts'
 import {
   ArchiveSessionRowButton, SessionArchiveConfirmDialog,
 } from '../src/client/session-actions/ArchiveSession.tsx'
+import { SessionDeleteDialog } from '../src/client/session-actions/DeleteSession.tsx'
 import { PinSessionRowButton } from '../src/client/session-actions/PinSession.tsx'
 import { SessionRenameDialog } from '../src/client/session-actions/RenameSession.tsx'
 import { RowActionToast } from '../src/client/session-actions/RowActionToast.tsx'
@@ -426,6 +428,112 @@ function ToastFrame({ renderSlot }: PropsRenderSlots<'shell.overlay'>) {
   return renderSlot('shell.overlay', {})
 }
 
+describe('SessionDeleteDialog', () => {
+  /** The dialog over a test-owned request source; settling clears the request the way apply does. */
+  function deleteDialog(confirmSessionDelete: SessionDeleteDialogInjected['confirmSessionDelete']) {
+    const request = createSnapshotStore<SessionDeleteDialogRequest | null>(null)
+    const settleSessionDelete = vi.fn(() => { request.set(null) })
+    render(
+      <SessionDeleteDialog
+        {...overlay}
+        t={t}
+        useDeleteRequest={bindSnapshotSelector(request)}
+        settleSessionDelete={settleSessionDelete}
+        confirmSessionDelete={confirmSessionDelete}
+      />,
+    )
+    const ask = (activity: SessionDeleteDialogRequest['activity'] = null): void => {
+      act(() => { request.set({ sessionId: sid('one'), displayTitle: 'Old session', activity }) })
+    }
+    return { request, settleSessionDelete, ask }
+  }
+
+  it('renders nothing until a deletion is requested', () => {
+    deleteDialog(vi.fn(async () => true))
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('states the retention boundary and deletes only after confirmation', async () => {
+    const pending = Promise.withResolvers<boolean>()
+    const confirmSessionDelete = vi.fn(() => pending.promise)
+    const { settleSessionDelete, ask } = deleteDialog(confirmSessionDelete)
+    ask()
+    const dialog = screen.getByRole('dialog', { name: '删除此会话？' })
+    expect(dialog.textContent).toContain('“Old session”')
+    expect(dialog.textContent).toContain('无法撤销')
+    expect(confirmSessionDelete).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', { name: '永久删除' }))
+    expect(confirmSessionDelete).toHaveBeenCalledWith(sid('one'))
+    expect(screen.getByRole('status').textContent).toBe('正在删除会话…')
+    // Closing is blocked while the Host call is pending.
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(settleSessionDelete).not.toHaveBeenCalled()
+    await act(async () => { pending.resolve(true) })
+    expect(settleSessionDelete).toHaveBeenCalledOnce()
+  })
+
+  it('settles the request when the confirmation is cancelled', () => {
+    const { settleSessionDelete, ask } = deleteDialog(vi.fn(async () => true))
+    ask()
+    fireEvent.click(screen.getByRole('button', { name: '取消' }))
+    expect(settleSessionDelete).toHaveBeenCalledOnce()
+  })
+
+  it('refuses to close while a deletion is in flight', async () => {
+    const pending = Promise.withResolvers<boolean>()
+    const confirmSessionDelete = vi.fn(() => pending.promise)
+    const { settleSessionDelete, ask } = deleteDialog(confirmSessionDelete)
+    ask()
+    fireEvent.click(screen.getByRole('button', { name: '永久删除' }))
+    fireEvent.keyDown(document, { key: 'Escape' })
+    expect(settleSessionDelete).not.toHaveBeenCalled()
+    await act(async () => { pending.resolve(true) })
+    expect(settleSessionDelete).toHaveBeenCalledOnce()
+  })
+
+  it('keeps the request when the injected confirmation declines without activity', async () => {
+    const confirmSessionDelete = vi.fn(async () => false)
+    const { request, settleSessionDelete, ask } = deleteDialog(confirmSessionDelete)
+    ask()
+    fireEvent.click(screen.getByRole('button', { name: '永久删除' }))
+    await waitFor(() => { expect(confirmSessionDelete).toHaveBeenCalledTimes(1) })
+    expect(settleSessionDelete).not.toHaveBeenCalled()
+    expect(request.getSnapshot()).not.toBeNull()
+  })
+
+  it('keeps the dialog open with a localized error when the Host fails', async () => {
+    const confirmSessionDelete = vi.fn(async (): Promise<boolean> => { throw new Error('session/in-use: a reader holds it') })
+    const { settleSessionDelete, ask } = deleteDialog(confirmSessionDelete)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      ask()
+      fireEvent.click(screen.getByRole('button', { name: '永久删除' }))
+      await waitFor(() => { expect(screen.getByRole('alert').textContent).toBe('删除失败，请重试。') })
+      // The request is still pending: the user can retry or cancel.
+      expect(settleSessionDelete).not.toHaveBeenCalled()
+      expect(screen.getByRole('dialog', { name: '删除此会话？' })).toBeTruthy()
+      expect(screen.getByRole('button', { name: '永久删除' })).toBeTruthy()
+      expect(warn).toHaveBeenCalled()
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('reports running work instead of offering to stop it', () => {
+    const { ask } = deleteDialog(vi.fn(async () => false))
+    ask([{ kind: 'turn' }, { kind: 'job', items: [{ id: 'bash-1', label: 'pnpm run build' }] }])
+    const dialog = screen.getByRole('dialog', { name: '会话仍在运行，暂时无法删除' })
+    expect(dialog.textContent).toContain('请先停止这些工作')
+    // The delete dialog names the work that keeps blocking it, never work it would stop.
+    const lines = [...screen.getByRole('list', { name: '仍在进行的工作' }).querySelectorAll('li')]
+      .map(li => li.textContent)
+    expect(lines).toEqual(['进行中的回合', '1 个后台任务：pnpm run build'])
+    expect(screen.queryByRole('button', { name: '永久删除' })).toBeNull()
+    expect(screen.getAllByRole('button', { name: '关闭' }).length).toBeGreaterThan(0)
+  })
+})
+
 describe('RowActionToast', () => {
   it('adds the archive filter action when the display mapping supplies no actions', () => {
     const instance = createWorkspaceViewStore().create()
@@ -508,6 +616,20 @@ describe('RowActionToast', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it.each([t, tEn])('renders the delete notices with their counts', async (translate) => {
+    const { notify } = await toastSurface(undefined, translate)
+    notify({ kind: 'sessionsDeleted', count: 1 })
+    expect(screen.getByRole('alert').textContent).toContain(translate('toast.sessionsDeleted.one', { n: 1 }))
+    notify({ kind: 'sessionsDeleted', count: 2 })
+    expect(screen.getByRole('alert').textContent).toContain(translate('toast.sessionsDeleted.other', { n: 2 }))
+    notify({ kind: 'sessionsDeletedPartial', count: 2 })
+    expect(screen.getByRole('alert').textContent).toContain(translate('toast.sessionsDeletedPartial.other', { n: 2 }))
+    notify({ kind: 'sessionsDeletedPartial', count: 1 })
+    expect(screen.getByRole('alert').textContent).toContain(translate('toast.sessionsDeletedPartial.one', { n: 1 }))
+    notify({ kind: 'deleteFailed' })
+    expect(screen.getByRole('alert').textContent).toContain(translate('toast.deleteFailed'))
   })
 
   it('renders nothing without a notice', async () => {

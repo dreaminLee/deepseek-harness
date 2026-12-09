@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs'
+import { resolve } from 'node:path'
 // @vitest-environment jsdom
 import { contextMenuHook, responsiveHooks, themeHooks } from '@deepseek-ai/dsh-client-test-runtime'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
@@ -2881,5 +2883,15 @@ describe('Workspace tree grouping', () => {
     dragEnd(alpha)
     expect(b.props.insertWorkspaceBefore).toHaveBeenCalledOnce()
     expect(b.props.insertWorkspaceBefore).toHaveBeenCalledWith(wid('alpha'), wid('gamma'))
+  })
+})
+
+describe('workspace dialog styles', () => {
+  it('defines every class the dialog component reads', () => {
+    const component = readFileSync(resolve('packages/client/ui-workspace/src/client/rows/WorkspaceDialogs.tsx'), 'utf8')
+    const stylesheet = readFileSync(resolve('packages/client/ui-workspace/src/client/rows/WorkspaceBrowser.module.css'), 'utf8')
+    const used = new Set([...component.matchAll(/\bcss\.([A-Za-z0-9_]+)/g)].map(match => match[1]!))
+    expect(used.size).toBeGreaterThan(0)
+    for (const name of used) expect(stylesheet).toContain(`.${name}`)
   })
 })
