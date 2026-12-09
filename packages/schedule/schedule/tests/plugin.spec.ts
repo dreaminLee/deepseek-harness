@@ -163,6 +163,41 @@ describe('shared Schedule management', () => {
     expect(await ask(delegated)).toEqual([{ kind: 'turn' }])
   })
 
+  it('removes every task targeting a Session being deleted', async () => {
+    const { ctx, service, resolve, createSession } = await setup()
+    const sessionId = brandString<SessionId>('delete-cleanup')
+    const created = await service.create({ prompt: 'check the build', title: 'Check the build',
+      timing: { kind: 'after', after_seconds: 3_600 }, target: { kind: 'session', sessionId },
+    }, sessionId)
+    if (created.target.kind !== 'session') throw new Error('expected a stable target')
+    expect(await service.catalog()).toHaveLength(1)
+
+    // Deletion removes the row even though nothing stopped it first: a task
+    // must not outlive the Session it delivers into. The hook is an emit, so the
+    // test drives the same listeners through `parallel` to await the cleanup.
+    ctx.emit('session/deleted', { sessionId })
+    // The notice is an emit: the cleanup is best effort after the Response.
+    await vi.waitFor(async () => { expect(await service.catalog()).toEqual([]) })
+    await vi.advanceTimersByTimeAsync(3_600_000)
+    expect(resolve).not.toHaveBeenCalled()
+    expect(createSession).not.toHaveBeenCalled()
+  })
+
+  it('tolerates a deletion notice with no tasks and reports a cleanup failure', async () => {
+    const { ctx, service } = await setup()
+    const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+    // No task targets this id: the cleanup returns without touching storage.
+    ctx.emit('session/deleted', { sessionId: brandString<SessionId>('no-tasks') })
+    await vi.waitFor(() => { expect(service.catalog()).toBeDefined() })
+
+    const internal = service as never as { removeSessionTasks(sessionId: SessionId): Promise<void> }
+    vi.spyOn(internal, 'removeSessionTasks').mockRejectedValueOnce(new Error('storage down'))
+    ctx.emit('session/deleted', { sessionId: brandString<SessionId>('cleanup-failure') })
+    await vi.waitFor(() => {
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('could not drop tasks'))
+    })
+  })
+
   it('stops a Session whose create write is still in flight', async () => {
     // Real timers: the test observes that the stop has not settled while the
     // create holds the queue, which a fake clock cannot express.

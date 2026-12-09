@@ -170,6 +170,7 @@ describe('plugin configuration', () => {
     const ctx = new Context()
     onTestFinished(async () => { await ctx.fiber.dispose(); await rm(root, { recursive: true, force: true }) })
     const provider = new SqliteSessionPersistence(ctx, ctx, { root }, {
+      delete: async () => false,
       hasStoredJsonl: async () => false, list: async () => [], stat: async () => undefined,
       prepare: async () => { throw new Error('no legacy history') },
     })

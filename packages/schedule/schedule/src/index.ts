@@ -359,7 +359,18 @@ export class ScheduleService extends TypertRemoteService {
       const stop = ctx.on('workspace/session-stop', async ({ sessionId }) => {
         await this.stopSessionTasks(sessionId)
       })
+      // Deleting a Session removes every task that targets it, whatever its
+      // status. This runs after the log is gone: an active reminder already
+      // blocked the deletion, so only paused/ended rows remain, and a failure
+      // here leaves a row that can only fail delivery — never loses a task that
+      // was still armed. The event is an emit, so the cleanup is best effort.
+      const deleted = ctx.on('session/deleted', ({ sessionId }) => {
+        void this.removeSessionTasks(sessionId).catch((error: unknown) => {
+          ctx.logger.warn(`schedule: could not drop tasks of deleted session '${sessionId}': ${String(error)}`)
+        })
+      })
       return () => {
+        deleted()
         stop()
         activity()
       }
@@ -804,6 +815,22 @@ export class ScheduleService extends TypertRemoteService {
       if (active.length === 0) return
       await this.removeRows(active.map(task => task.record.id), 'schedule stop failed', true)
       for (const task of active) this.queueNotification(task, sessionId, 'deleted')
+    })
+  }
+
+  /**
+   * Remove every task that targets one Session, whatever its status, so no
+   * reminder outlives the Session it would deliver into.
+   * @param sessionId - Session being deleted.
+   */
+  private async removeSessionTasks(sessionId: SessionId): Promise<void> {
+    await this.serialize(async () => {
+      const domain = await this.getDomain()
+      const targeted = [...domain.table('tasks').entries()]
+        .map(([, task]) => task)
+        .filter(task => task.target.kind !== 'new' && task.target.sessionId === sessionId)
+      if (targeted.length === 0) return
+      await this.removeRows(targeted.map(task => task.record.id), 'schedule deletion cleanup failed', true)
     })
   }
 

@@ -8,18 +8,21 @@ import { meta, oneTurnLog, runPersistenceContract } from '../../session-persiste
 import { persistenceFixture } from './fixtures/persistence.ts'
 import { headSegment, storedEvents } from './fixtures/store.ts'
 
-runPersistenceContract('sqlite', async () => {
-  const fixture = await persistenceFixture()
-  const backend = await fixture.mount('sqlite')
-  return {
-    persistence: backend.persistence,
-    dispose: () => backend.context.fiber.dispose(),
-    reopen: async () => {
-      const reopened = await fixture.mount('sqlite')
-      return { persistence: reopened.persistence, dispose: () => reopened.context.fiber.dispose() }
-    },
-  }
-})
+runPersistenceContract(
+  'sqlite',
+  async () => {
+    const fixture = await persistenceFixture()
+    const backend = await fixture.mount('sqlite')
+    return {
+      persistence: backend.persistence,
+      dispose: () => backend.context.fiber.dispose(),
+      reopen: async () => {
+        const reopened = await fixture.mount('sqlite')
+        return { persistence: reopened.persistence, dispose: () => reopened.context.fiber.dispose() }
+      },
+    }
+  },
+)
 
 describe('SQLite persistence plugin', () => {
   it('registers the service before creating the database and initializes on first create', async () => {

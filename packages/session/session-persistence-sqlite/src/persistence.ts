@@ -9,7 +9,8 @@ import { z } from 'zod'
 import { HarnessError } from '@deepseek-ai/dsh-llm'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import { SessionPersistence, SessionAlreadyExistsError, SessionPersistenceNotFoundError, materializeCreateHeader } from '@deepseek-ai/dsh-session-persistence'
-import type { SessionAccess, SessionPersistenceCreateOptions, SessionPersistenceOpenOptions,
+import type { SessionAccess, SessionPersistenceCreateOptions, SessionPersistenceDeleteOptions,
+  SessionPersistenceOpenOptions,
   SessionPersistenceStatOptions, SessionPersistenceListOptions, SessionPersistenceSnapshot } from '@deepseek-ai/dsh-session-persistence'
 import { SessionId } from '@deepseek-ai/dsh-session'
 import type { SessionHeader } from '@deepseek-ai/dsh-session'
@@ -245,6 +246,62 @@ export class SqliteSessionPersistence extends SessionPersistence {
   }
 
   async flush(): Promise<void> { await this.sqlite.flush() }
+
+  /**
+   * Remove one stored session. This provider serves a union of the Segment
+   * store and the JSONL artifacts it imported, so both are removed: the
+   * retained JSONL source is a live read path (`stat`, `list`, and `open` fall
+   * back to it), and leaving it would resurrect the session after the SQLite
+   * row is gone.
+   *
+   * The routing record is removed before the row commits: a crash then leaves
+   * an unmarked but fully usable SQLite session that a retry can delete, never
+   * a marker whose row is missing.
+   * @param id - the stored session to remove.
+   * @param options - optional cancellation observed before destructive work.
+   * @returns whether a session visible at call time was removed.
+   */
+  async delete(id: SessionId, options?: SessionPersistenceDeleteOptions): Promise<boolean> {
+    options?.signal?.throwIfAborted()
+    await this.start()
+    await this.sqlite.assertRoutingDatabase()
+    // Ownership and open handles are checked before any destructive step: the
+    // retained JSONL source is a live read path and must not disappear for a
+    // Session this process still serves. The row probe decodes nothing, so a
+    // damaged header stays deletable.
+    const stored = await this.sqlite.hasRow(id)
+    if (stored) this.sqlite.assertRemovable(id)
+    options?.signal?.throwIfAborted()
+    // The source is removed first because its backend holds the artifact lease
+    // that the row removal below also needs; a row-removal failure after this
+    // point leaves a usable SQL Session and a retry finishes the deletion.
+    const imported = await this.jsonl.delete(id, options)
+    options?.signal?.throwIfAborted()
+    // The routing record is unlinked and fsynced before the row commits. A
+    // crash then leaves an unmarked but fully usable SQLite session that a
+    // retry deletes, never a marker whose row is missing — the state `list()`
+    // reports as the whole store missing a Session.
+    await this.removeMarker(id)
+    this.publishedRoutes.delete(id)
+    const removedRow = stored ? await this.sqlite.remove(id, options?.signal) : false
+    return removedRow || imported
+  }
+
+  /** Unlink the routing record that selected this provider for one Session. */
+  private async removeMarker(id: SessionId): Promise<void> {
+    // `force` makes an absent record a no-op; every other unlink failure is a
+    // storage fault the deletion reports.
+    await rm(this.markerPath(id), { force: true })
+    // The disappearance of the record is what hides the Session in a crash;
+    // make it durable where the platform supports directory syncs.
+    try {
+      await this.syncDirectory()
+    } catch (_error: unknown) {
+      // Best effort: the record is already unlinked, so a directory fsync
+      // failure cannot undo the delete (the marker may reappear only on a
+      // crash, and then the row is still present and the retry removes both).
+    }
+  }
 
   /**
    * Reclaim unused SQLite pages and truncate the WAL on an isolated worker connection.
