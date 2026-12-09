@@ -4216,6 +4216,20 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
     ],
   },
   {
+    key: 'sessionDeletion',
+    summary: 'Orchestrates permanent deletion of one Session subtree.',
+    description: 'Orchestrates permanent deletion of one Session subtree.\n\nThe order is load-bearing: activity is checked for every target before any write, every target is released before any log is removed, and each target\'s pre-cleanup runs before its own log. A refused or failed step leaves the remaining targets untouched and names what already succeeded.',
+    methods: [
+      {
+        signature: 'async deleteSession(request: SessionDeletionRequest): Promise<SessionDeletionResult>',
+        description: 'Delete one stored Session and its subagent-origin descendants.\n\nRefuses, without writing, while any target still runs work or stays live after the release request. An already absent Session resolves with an empty result, so retrying a completed deletion is safe.',
+        parameters: [{ name: 'request', description: 'the Session to delete and optional cancellation.' }],
+        returns: 'the identities this call removed.',
+        throws: ['{SessionDeletionActiveError} when a target still runs work.', '{SessionDeletionLiveError} when a target cannot be released.', '{SessionDeletionInProgressError} on a concurrent deletion of a target.', '{SessionDeletionBlockedError} when a cleanup hook refuses.', '{SessionDeletionFailedError} when the first target\'s log cannot be removed.', '{SessionDeletionPartialError} when a later target fails after earlier ones were removed.'],
+      },
+    ],
+  },
+  {
     key: 'sessionFeedback',
     summary: 'Host Remote through which a product surface records a Session-level remark.',
     description: 'Host Remote through which a product surface records a Session-level remark.',
@@ -4244,7 +4258,7 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
   {
     key: 'sessionPersistence',
     summary: 'Durable append-only session storage addressed through per-session handles.',
-    description: 'Durable append-only session storage addressed through per-session handles.\n\nStorage semantics shared by every backend: events are contiguous from seq 0 and never rewritten; a torn physical tail is never returned to a reader and is truncated by the write path before its first append; reads validate current-format records only and refuse unknown vocabulary fail-closed. `append` persists best-effort; `flush` — per handle or service-wide — is the durability barrier.\n\nVisibility: a created session is observable through `stat`/`list`/`open` in this process from the moment `create` resolves, even while a backend defers physical materialization (a pure optimization); other processes see the session only once it materializes, and a session that never materialized before a crash never existed. `SessionHandle.flush` forces materialization.\n\nFreshness: once an `append` or `flush` resolves, reads started afterwards on this backend instance observe at least that prefix.',
+    description: 'Durable append-only session storage addressed through per-session handles.\n\nStorage semantics shared by every backend: events are contiguous from seq 0 and never rewritten; a torn physical tail is never returned to a reader and is truncated by the write path before its first append; reads validate current-format records only and refuse unknown vocabulary fail-closed. `append` persists best-effort; `flush` — per handle or service-wide — is the durability barrier.\n\nDeletion removes one Session\'s identity and its reachable log; it removes a whole session, never part of one, and the append-only guarantees above hold until a delete commits. Bytes a backend keeps after that — shared with other Sessions or retained by its format, as SQLite does until an offline rebuild — are backend-owned and unreachable through this seam.\n\nVisibility: a created session is observable through `stat`/`list`/`open` in this process from the moment `create` resolves, even while a backend defers physical materialization (a pure optimization); other processes see the session only once it materializes, and a session that never materialized before a crash never existed. `SessionHandle.flush` forces materialization.\n\nFreshness: once an `append` or `flush` resolves, reads started afterwards on this backend instance observe at least that prefix.',
     methods: [
       {
         signature: 'readonly identity: symbol = Symbol(\'sessionPersistence\')',
@@ -4283,6 +4297,13 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'List every stored session visible to this process, in no promised order.',
         parameters: [{ name: 'options', description: 'optional cancellation.' }],
         returns: 'one snapshot per stored session.',
+      },
+      {
+        signature: 'abstract delete(id: SessionId, options?: SessionPersistenceDeleteOptions): Promise<boolean>',
+        description: 'Permanently remove one stored session\'s identity and reachable log.\n\nThe call behaves like a write open that never returns a handle: it claims in-process write ownership and the backend\'s cross-process write lease, then removes the session under both. It never decodes the log, so a damaged or unsupported artifact stays deletable.\n\nVisibility: once this resolves, later `stat` calls return `undefined`, `list` omits the session, and `open` rejects with SessionPersistenceNotFoundError — in this process and in every other process on the same storage. A read already in flight returns a valid committed prefix or the not-found error, never a corruption error.\n\nDurability: a resolved delete is the deletion barrier. Re-creating the same id afterwards is legal and must never reuse the deleted session\'s revision.',
+        parameters: [{ name: 'id', description: 'the stored session to remove.' }, { name: 'options', description: 'optional cancellation observed before destructive work.' }],
+        returns: '`true` when this call removed a session that was visible at call time; `false` when no durable session existed. A create that still owns the id throws {@link SessionAlreadyOwnedError} instead. Deleting twice is idempotent.',
+        throws: ['{SessionAlreadyOwnedError} when this process or another one holds the session\'s write ownership or lease.', '{SessionInUseError} when this backend instance still has handles open for the session; close them first.'],
       },
     ],
   },
@@ -6121,6 +6142,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'the complete resulting archive set.',
       },
       {
+        signature: '@Remote(\'deleteSession\') deleteSession(request: WorkspaceDeleteSessionRequest): Promise<WorkspaceDeleteSessionValue>',
+        description: 'Permanently delete one Session and its subagent-origin descendants.\n\nRefused as `workspace/session-active` without a write while any target still runs work, as `session/live` when a target cannot be released, as `session/in-use` when a reader or write lease still holds it, as `session/delete-failed` when its log cannot be removed, and as `session/delete-partial` naming what was already removed when a later target fails.',
+        parameters: [{ name: 'request', description: 'Session identity to delete.' }],
+        returns: 'every Session identity this call removed, descendants first.',
+      },
+      {
         signature: '@Remote(\'archiveAllSessions\') archiveAllSessions( request: WorkspaceArchiveAllSessionsRequest, ): Promise<WorkspaceArchiveAllSessionsValue>',
         description: 'Hide every unarchived Session of one Workspace from grouping surfaces, keeping the Workspace. Refused as `workspace/sessions-active` without a write while any of them has running work.',
         parameters: [{ name: 'request', description: 'Workspace identity.' }],
@@ -6267,6 +6294,22 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Unpin one session durably by dropping it from the registry-global pin set. Unpinning runs no session-existence check because removing an id cannot introduce an unknown one, so an entry whose session is gone still resolves. An id that is not pinned resolves without writing.',
         parameters: [{ name: 'sessionId', description: 'The session to unpin.' }],
         returns: 'resolution after durability.',
+      },
+      {
+        signature: 'beginSessionDeletion(sessionId: SessionId): Promise<void>',
+        description: 'Record that a Session\'s log is about to be deleted.\n\nWritten before the log is removed so a crash between the log delete and the accounting cleanup is recoverable: startup sees the intent, finds the log gone, and finishes the cleanup. An id the registry does not account for writes nothing.',
+        parameters: [{ name: 'sessionId', description: 'the Session being deleted.' }],
+      },
+      {
+        signature: 'releaseSessionDeletion(sessionId: SessionId): void',
+        description: 'Release this process\'s in-flight guard for one deletion without touching the persisted intent. The orchestrator calls it after every attempt, successful or not: on success the accounting removal already released it, and on failure the intent must stay recoverable, so a later registry operation (or startup) can resolve it against the stored log.',
+        parameters: [{ name: 'sessionId', description: 'the Session whose deletion attempt settled.' }],
+      },
+      {
+        signature: 'removeSession(sessionId: SessionId): Promise<boolean>',
+        description: 'Remove one session from every durable registry record: its single accounting slot, the archive set, and the pin set. This is the registry half of deleting a session, so it runs after the session log is gone and must stay idempotent.\n\nThe header index entry is dropped in the same call, because that index is what keeps a removed session visible through `Workspace.sessionIds` even when its log no longer exists.',
+        parameters: [{ name: 'sessionId', description: 'The session to remove.' }],
+        returns: 'whether durable registry state changed; an id the registry never knew resolves `false` without writing.',
       },
       {
         signature: 'async resolveByPath(path: string): Promise<Workspace | undefined>',
@@ -6914,6 +6957,22 @@ export const EVENT_API: readonly EventApiEntry[] = [
     parameters: [{ name: 'session', description: 'the session just entered and announced.' }],
   },
   {
+    name: 'session/deleted',
+    mode: 'emit',
+    signature: '\'session/deleted\'(request: SessionDeletedRequest): void',
+    summary: 'Notice that one stored Session\'s log has been deleted.',
+    description: 'Notice that one stored Session\'s log has been deleted. Emitted as soon as the log is gone, before the Workspace accounting cleanup, so consumers release their remaining references (derived caches, indexes, temp files, scheduled tasks) and clients drop the row even when only the deletion intent can finish the accounting. The deletion orchestrator logs and contains a listener\'s synchronous throw, and logs a rejected promise from an asynchronous cleanup; neither fails the committed deletion.',
+    parameters: [{ name: 'request', description: 'the deleted Session identity.' }],
+  },
+  {
+    name: 'session/deleting',
+    mode: 'parallel',
+    signature: '\'session/deleting\'(request: SessionDeletingRequest): Promise<void> | void',
+    summary: 'Awaited parallel pre-cleanup for one Session about to be deleted, run before the log is removed.',
+    description: 'Awaited parallel pre-cleanup for one Session about to be deleted, run before the log is removed. Providers drop or detach durable references that must not outlive the Session and cannot be cleaned afterwards — an IM chat binding, a share. A provider that stores such references must implement this hook; a provider that never stored the Session resolves without writing. A rejection aborts the deletion.',
+    parameters: [{ name: 'request', description: 'the Session about to be deleted.' }],
+  },
+  {
     name: 'session/disposed',
     mode: 'emit',
     signature: '\'session/disposed\'(this: Scoped<Session>, session: Session): void',
@@ -6936,6 +6995,14 @@ export const EVENT_API: readonly EventApiEntry[] = [
     summary: 'Awaited parallel durability checkpoint: every listener runs and the caller awaits all of them, with no waterfall veto.',
     description: 'Awaited parallel durability checkpoint: every listener runs and the caller awaits all of them, with no waterfall veto. Scope-filtered dispatch (`@deepseek-ai/dsh-scope`) reuses the session\'s owner scope.',
     parameters: [{ name: 'session', description: 'the session whose buffered events must reach durable storage.' }],
+  },
+  {
+    name: 'session/releasing',
+    mode: 'parallel',
+    signature: '\'session/releasing\'(request: SessionReleaseRequest): Promise<void> | void',
+    summary: 'Awaited parallel request to release the runtime state one Session still holds — its Agent, write handle, and any scope that would keep the log open — so a caller may then delete the stored Session.',
+    description: 'Awaited parallel request to release the runtime state one Session still holds — its Agent, write handle, and any scope that would keep the log open — so a caller may then delete the stored Session.\n\nA provider must refuse rather than stop a Session that is running work (a turn, a background job, a subagent, an active reminder); the caller checks activity first. Every provider is awaited, and any rejection aborts the deletion.',
+    parameters: [{ name: 'request', description: 'the Session whose runtime state must be released.' }],
   },
   {
     name: 'settings/document-updated',
@@ -11518,6 +11585,22 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SessionDataWriteOptions {\n    readonly mode: \'write\';\n    readonly signal?: AbortSignal;\n}',
   },
   {
+    name: 'SessionDeletedRequest',
+    declaration: 'export interface SessionDeletedRequest {\n    readonly sessionId: SessionId;\n}',
+  },
+  {
+    name: 'SessionDeletingRequest',
+    declaration: 'export interface SessionDeletingRequest {\n    readonly sessionId: SessionId;\n}',
+  },
+  {
+    name: 'SessionDeletionRequest',
+    declaration: 'export interface SessionDeletionRequest {\n    readonly sessionId: SessionId;\n    readonly signal?: AbortSignal;\n}',
+  },
+  {
+    name: 'SessionDeletionResult',
+    declaration: 'export interface SessionDeletionResult {\n    readonly deletedSessionIds: readonly SessionId[];\n}',
+  },
+  {
     name: 'SessionEndInput',
     declaration: 'export interface SessionEndInput {\n    reason: \'clear\' | \'logout\' | \'prompt_input_exit\' | \'resume\' | \'other\';\n    sessionId: string;\n}',
   },
@@ -11794,6 +11877,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SessionPersistenceCreateOptions {\n    readonly signal?: AbortSignal;\n    readonly inheritedEventCount?: SessionLogOffset;\n    readonly parentSource?: {\n        readonly sessionId: SessionId;\n        readonly endSeq: SessionLogOffset;\n        readonly events: readonly SessionEvent[];\n    };\n}',
   },
   {
+    name: 'SessionPersistenceDeleteOptions',
+    declaration: 'export interface SessionPersistenceDeleteOptions {\n    readonly signal?: AbortSignal;\n}',
+  },
+  {
     name: 'SessionPersistenceListOptions',
     declaration: 'export interface SessionPersistenceListOptions {\n    readonly signal?: AbortSignal;\n}',
   },
@@ -11912,6 +11999,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionReferenceMentionCandidate',
     declaration: 'export interface SessionReferenceMentionCandidate extends SessionReferenceCandidate {\n    mention: string;\n}',
+  },
+  {
+    name: 'SessionReleaseRequest',
+    declaration: 'export interface SessionReleaseRequest {\n    readonly sessionId: SessionId;\n}',
   },
   {
     name: 'SessionRenameRequest',
@@ -13648,6 +13739,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'WorkspaceDeleteRequest',
     declaration: 'export interface WorkspaceDeleteRequest {\n    readonly workspaceId: WorkspaceId;\n}',
+  },
+  {
+    name: 'WorkspaceDeleteSessionRequest',
+    declaration: 'export interface WorkspaceDeleteSessionRequest {\n    readonly sessionId: SessionId;\n}',
+  },
+  {
+    name: 'WorkspaceDeleteSessionValue',
+    declaration: 'export interface WorkspaceDeleteSessionValue {\n    readonly deletedSessionIds: readonly SessionId[];\n}',
   },
   {
     name: 'WorkspaceDeleteValue',
