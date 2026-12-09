@@ -4,6 +4,7 @@ import { notifySubscribers } from '@deepseek-ai/dsh-client-store'
 import type {} from '@deepseek-ai/dsh-api-workspace-controller/remote'
 import { isRemoteFailure } from '@deepseek-ai/dsh-api-gateway/client'
 import type { RemoteFailure, RemoteResult, TypertClientRemote } from '@deepseek-ai/dsh-typert-protocol'
+import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {
   WorkspaceArchiveSessionRequest,
   WorkspaceArchiveValue,
@@ -12,6 +13,8 @@ import type {
   WorkspaceBaseline,
   WorkspaceCreateRequest,
   WorkspaceCreateValue,
+  WorkspaceDeleteSessionRequest,
+  WorkspaceDeleteSessionValue,
   WorkspaceDeleteValue,
   WorkspaceInsertSessionBeforeRequest,
   WorkspaceOrderValue,
@@ -209,6 +212,20 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
   }
 
   /**
+   * Delete one Session and its subagent descendants, then drop them from the
+   * local projection so the rows disappear before the pushed frames arrive.
+   * @param sessionId - Session requested for deletion.
+   * @returns generated Remote result.
+   */
+  async deleteSession(
+    sessionId: WorkspaceDeleteSessionRequest['sessionId'],
+  ): Promise<RemoteResult<WorkspaceDeleteSessionValue>> {
+    const result = await this.remote.deleteSession({ sessionId })
+    if (result.ok) this.installRemovedSessions(result.value.deletedSessionIds)
+    return result
+  }
+
+  /**
    * Unarchive one Session and install the returned complete archive set.
    * A reply superseded by a later archive request or a pushed set installs nothing.
    * @param sessionId - Session to unarchive.
@@ -383,6 +400,18 @@ export class ClientWorkspaceModel implements WorkspaceFollowSink {
     if (archivedSessionIds.length === this.archivedSessionIds.length
       && archivedSessionIds.every((id, index) => id === this.archivedSessionIds[index])) return
     this.archivedSessionIds = [...archivedSessionIds]
+    this.invalidate()
+  }
+
+  /** Drop deleted Sessions from membership and from both registry-global sets. */
+  private installRemovedSessions(deletedSessionIds: readonly SessionId[]): void {
+    if (deletedSessionIds.length === 0) return
+    const removed = new Set(deletedSessionIds)
+    this.items = this.items.map(item => item.sessionIds.some(id => removed.has(id))
+      ? { ...item, sessionIds: item.sessionIds.filter(id => !removed.has(id)) }
+      : item)
+    this.archivedSessionIds = this.archivedSessionIds.filter(id => !removed.has(id))
+    this.pinnedSessionIds = this.pinnedSessionIds.filter(id => !removed.has(id))
     this.invalidate()
   }
 

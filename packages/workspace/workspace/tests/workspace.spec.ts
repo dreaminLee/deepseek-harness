@@ -17,16 +17,21 @@ import type { SessionPersistenceRevision } from '@deepseek-ai/dsh-session-persis
 import type { SessionPersistenceSnapshot } from '@deepseek-ai/dsh-session-persistence'
 import { MemoryMediaPool, MemoryStorageBackend } from '../../../storage/storage-domain/tests/helpers/memory-backend.ts'
 import WorkspaceRegistry, {
-  type WorkspaceId,
   type workspaceDomainState,
   WorkspaceActiveSessionsError,
+  WorkspaceId,
   WorkspaceMoveInvalidError,
   WorkspaceOrderInvalidError,
+  WorkspaceUnknownSessionError,
 } from '../src/index.ts'
 import type { Config, WorkspaceDomainState, WorkspaceRecord } from '../src/index.ts'
 import { defaultWorkspaceTitle, fullyQualifiedWorkspacePath } from '../src/paths.ts'
 import * as workspacePaths from '../src/paths.ts'
 
+/**
+ * Stamp the fixtures at the previous domain version: every test then also
+ * proves the current reader accepts compatible predecessor records.
+ */
 const DOMAIN_VERSION = 2
 
 const header = (id: string, cwd?: string, createdAt = 0): SessionHeader => ({
@@ -44,6 +49,8 @@ interface HarnessOptions {
   sessionStore?: boolean
   backend?: StorageBackend
   config?: Config
+  /** Make the persistence probe fail, for the deletion intent's unknown-state path. */
+  failStat?: boolean
 }
 
 /** Boot the real storage/domain/registry composition over controllable header-only peers. */
@@ -60,7 +67,16 @@ async function harness(options: HarnessOptions = {}) {
   const list = vi.fn(async (): Promise<SessionPersistenceSnapshot[]> =>
     listed.map(header => ({ header, revision: brandString<SessionPersistenceRevision>(`rev-${header.id}`) })))
   const open = vi.fn(() => { throw new Error('event bodies must not be opened') })
-  const stat = vi.fn(() => { throw new Error('per-session stat must not be needed') })
+  // Only a pending deletion intent reads one Session's stored state; every
+  // other registry path works from the single listing above.
+  const stat = vi.fn(async (id: SessionId) => {
+    if (options.failStat === true) throw new Error('storage is down')
+    const found = listed.find(header => header.id === id)
+    return found === undefined ? undefined : {
+      header: found,
+      revision: brandString<SessionPersistenceRevision>(`rev-${found.id}`),
+    }
+  })
   ctx.provide('sessionPersistence', { list, open, stat } as never)
 
   if (options.sessionStore === true) {
@@ -101,6 +117,36 @@ async function storageContext(pool: MemoryMediaPool, backend: StorageBackend = n
   ctx.storage.mount('domain', facility)
   ctx.provide('storageDomain', facility)
   return ctx
+}
+
+/** Backend wrapper that can fail the second global write after a test arms it. */
+function armedGlobalFailureBackend(pool: MemoryMediaPool) {
+  const inner = new MemoryStorageBackend(pool)
+  let armed = false
+  let globals = 0
+  const backend: StorageBackend = {
+    kv: {
+      open: async (descriptor) => {
+        const unit = await inner.kv.open(descriptor)
+        return {
+          loadAll: () => unit.loadAll(),
+          putRecord: (table, key, value) => unit.putRecord(table, key, value),
+          deleteRecord: (table, key) => unit.deleteRecord(table, key),
+          deleteRecords: (table, keys) => unit.deleteRecords(table, keys),
+          setGlobal: async (value) => {
+            if (armed) {
+              globals += 1
+              if (globals === 2) throw new Error('final accounting write failed')
+            }
+            await unit.setGlobal(value)
+          },
+          close: () => unit.close(),
+        }
+      },
+    },
+    close: () => inner.close(),
+  }
+  return { backend, arm: () => { armed = true; globals = 0 } }
 }
 
 /** Backend wrapper that injects one selected bootstrap write failure. */
@@ -1518,6 +1564,231 @@ describe('registry-global session unpin', () => {
     await expect(result.registry.unpinSession(brandString<SessionId>('vanished'))).resolves.toBeUndefined()
     expect(result.registry.pinnedSessionIds).toEqual([])
     expect(result.list.mock.calls.length).toBe(listingsBefore)
+  })
+})
+
+describe('registry Session removal', () => {
+  it('drops the accounting slot, archive record, and pin, and stays removed after a restart', async () => {
+    const dir = await makeDir('remove-session-home')
+    const pool = new MemoryMediaPool()
+    const first = await harness({
+      pool,
+      sessions: [header('accounted', dir, 100), header('archived', dir, 200), header('pinned', dir, 300)],
+    })
+    const workspace = first.registry.list()[0]!
+    await first.registry.archiveSession(brandString<SessionId>('archived'))
+    await first.registry.pinSession(brandString<SessionId>('pinned'))
+
+    await expect(first.registry.removeSession(brandString<SessionId>('accounted'))).resolves.toBe(true)
+    expect(first.registry.get(workspace.id)!.sessionIds).not.toContain('accounted')
+    expect(storedRecord(pool, workspace.id).sessionIds).not.toContain('accounted')
+
+    await expect(first.registry.removeSession(brandString<SessionId>('archived'))).resolves.toBe(true)
+    expect(first.registry.archivedSessionIds).toEqual([])
+    expect(storedState(pool).archivedSessionIds).toEqual([])
+
+    await expect(first.registry.removeSession(brandString<SessionId>('pinned'))).resolves.toBe(true)
+    expect(first.registry.pinnedSessionIds).toEqual([])
+    expect(storedState(pool).pinnedSessionIds).toEqual([])
+
+    // A second removal is a no-op and writes nothing.
+    const writes = first.changes.filter(change => change.table === '').length
+    await expect(first.registry.removeSession(brandString<SessionId>('accounted'))).resolves.toBe(false)
+    expect(first.changes.filter(change => change.table === '').length).toBe(writes)
+
+    await first.fiber.dispose()
+    const restarted = await harness({ pool })
+    expect(restarted.registry.get(workspace.id)!.sessionIds).toEqual([])
+    expect(restarted.registry.archivedSessionIds).toEqual([])
+    expect(restarted.registry.pinnedSessionIds).toEqual([])
+    await restarted.fiber.dispose()
+  })
+
+  it('hides the removed Session from the membership projection immediately', async () => {
+    const dir = await makeDir('remove-session-projection')
+    const result = await harness({ sessions: [header('gone', dir, 100), header('kept', dir, 200)] })
+    const workspace = result.registry.list()[0]!
+    expect(workspace.sessionIds).toEqual(['kept', 'gone'])
+
+    await expect(result.registry.removeSession(brandString<SessionId>('gone'))).resolves.toBe(true)
+    expect(workspace.sessionIds).toEqual(['kept'])
+    // The id is no longer known to the registry, so session-existence checks
+    // and pin/archive requests refuse it before touching storage.
+    result.setSessions([header('kept', dir, 200)])
+    await expect(result.registry.pinSession(brandString<SessionId>('gone')))
+      .rejects.toBeInstanceOf(WorkspaceUnknownSessionError)
+  })
+
+  it('finishes an interrupted removal recorded by the durable marker', async () => {
+    const dir = await makeDir('remove-session-recovery')
+    const workspaceId = brandString<WorkspaceId>('00000000-0000-4000-8000-00000000000c')
+    const pool = storedPool(
+      [[workspaceId, record(dir, ['gone', 'kept'], '2026-07-24T00:00:00.000Z')]],
+      {
+        initialized: true,
+        workspaceIds: [workspaceId],
+        archivedSessionIds: ['gone'],
+        pinnedSessionIds: [],
+        pendingMutation: { operation: 'remove-session', sessionId: brandString<SessionId>('gone') },
+      },
+    )
+
+    const recovered = await harness({ pool, sessions: [header('kept', dir, 200)] })
+    expect(storedRecord(pool, workspaceId).sessionIds).toEqual(['kept'])
+    expect(recovered.registry.archivedSessionIds).toEqual([])
+    expect(storedState(pool).pendingMutation).toBeUndefined()
+    expect(recovered.registry.get(workspaceId)!.sessionIds).toEqual(['kept'])
+    await recovered.fiber.dispose()
+  })
+})
+
+describe('Session deletion intent recovery', () => {
+  it('clears an aborted intent whose log is still stored and keeps the accounting', async () => {
+    const dir = await makeDir('deletion-intent-aborted')
+    const pool = new MemoryMediaPool()
+    const first = await harness({ pool, sessions: [header('kept', dir, 100)] })
+    await first.registry.beginSessionDeletion(brandString<SessionId>('kept'))
+    expect(storedState(pool).pendingMutation).toEqual({ operation: 'delete-session', sessionId: 'kept' })
+    await first.fiber.dispose()
+
+    const restarted = await harness({ pool, sessions: [header('kept', dir, 100)] })
+    // The log survived, so the deletion never committed: accounting stays.
+    expect(restarted.registry.list()[0]!.sessionIds).toEqual(['kept'])
+    expect(storedState(pool).pendingMutation).toBeUndefined()
+    expect(restarted.stat).toHaveBeenCalled()
+    await restarted.fiber.dispose()
+  })
+
+  it('finishes the accounting cleanup when the intent survived the log removal', async () => {
+    const dir = await makeDir('deletion-intent-finished')
+    const pool = new MemoryMediaPool()
+    const first = await harness({ pool, sessions: [header('gone', dir, 100)] })
+    const workspace = first.registry.list()[0]!
+    await first.registry.archiveSession(brandString<SessionId>('gone'))
+    await first.registry.beginSessionDeletion(brandString<SessionId>('gone'))
+    await first.fiber.dispose()
+
+    // The process died after the log was removed; only the accounting is left.
+    const restarted = await harness({ pool, sessions: [] })
+    expect(restarted.registry.get(workspace.id)?.sessionIds ?? []).not.toContain('gone')
+    expect(restarted.registry.archivedSessionIds).toEqual([])
+    expect(storedState(pool).pendingMutation).toBeUndefined()
+    await restarted.fiber.dispose()
+  })
+
+  it('brands a raw Workspace id without copying it', () => {
+    expect(WorkspaceId('probe-workspace')).toBe('probe-workspace')
+  })
+
+  it('keeps a removal marker when the final accounting write fails', async () => {
+    const dir = await makeDir('remove-session-final-failure')
+    const pool = new MemoryMediaPool()
+    const faulty = armedGlobalFailureBackend(pool)
+    const result = await harness({ pool, backend: faulty.backend, sessions: [header('kept', dir, 100)] })
+    faulty.arm()
+    // The intent marker write succeeds; the cleanup write that clears it fails.
+    await expect(result.registry.removeSession(brandString<SessionId>('kept'))).resolves.toBe(true)
+    expect(storedState(result.pool).pendingMutation).toEqual({ operation: 'remove-session', sessionId: 'kept' })
+    await result.fiber.dispose()
+  })
+
+  it('clears pinned accounting when a deletion intent is recovered', async () => {
+    const dir = await makeDir('deletion-intent-pinned')
+    const pool = new MemoryMediaPool()
+    const first = await harness({ pool, sessions: [header('pinned', dir, 100)] })
+    await first.registry.pinSession(brandString<SessionId>('pinned'))
+    await first.registry.beginSessionDeletion(brandString<SessionId>('pinned'))
+    await first.fiber.dispose()
+
+    const restarted = await harness({ pool, sessions: [] })
+    expect(restarted.registry.pinnedSessionIds).toEqual([])
+    expect(storedState(pool).pendingMutation).toBeUndefined()
+    await restarted.fiber.dispose()
+  })
+
+  it('keeps the intent pending when the stored log cannot be read', async () => {
+    const dir = await makeDir('deletion-intent-unreadable')
+    const pool = new MemoryMediaPool()
+    const first = await harness({ pool, sessions: [header('kept', dir, 100)] })
+    await first.registry.beginSessionDeletion(brandString<SessionId>('kept'))
+    await first.fiber.dispose()
+
+    const restarted = await harness({ pool, sessions: [header('kept', dir, 100)], failStat: true })
+    // Unknown state is treated as still stored: the accounting stays and the
+    // intent remains for the next startup.
+    expect(restarted.registry.list()[0]!.sessionIds).toEqual(['kept'])
+    expect(storedState(pool).pendingMutation).toEqual({ operation: 'delete-session', sessionId: 'kept' })
+    await restarted.fiber.dispose()
+  })
+
+  it('finishes an intent for an archived Session whose Workspace is gone', async () => {
+    const dir = await makeDir('deletion-intent-workspace-gone')
+    const pool = new MemoryMediaPool()
+    const first = await harness({ pool, sessions: [header('gone', dir, 100)] })
+    const workspace = first.registry.list()[0]!
+    await first.registry.archiveSession(brandString<SessionId>('gone'))
+    await first.registry.delete(workspace.id)
+    await first.registry.beginSessionDeletion(brandString<SessionId>('gone'))
+    expect(storedState(pool).pendingMutation).toEqual({ operation: 'delete-session', sessionId: 'gone' })
+    await first.fiber.dispose()
+
+    const restarted = await harness({ pool, sessions: [] })
+    expect(restarted.registry.archivedSessionIds).toEqual([])
+    expect(storedState(pool).pendingMutation).toBeUndefined()
+    await restarted.fiber.dispose()
+  })
+
+  it('removes an archived Session whose Workspace is gone', async () => {
+    const dir = await makeDir('remove-session-archived-only')
+    const result = await harness({ sessions: [header('gone', dir, 100)] })
+    const workspace = result.registry.list()[0]!
+    await result.registry.archiveSession(brandString<SessionId>('gone'))
+    await result.registry.delete(workspace.id)
+
+    await expect(result.registry.removeSession(brandString<SessionId>('gone'))).resolves.toBe(true)
+    expect(result.registry.archivedSessionIds).toEqual([])
+    expect(storedState(result.pool).archivedSessionIds).toEqual([])
+    await result.fiber.dispose()
+  })
+
+  it('writes no intent for an id the registry does not account for', async () => {
+    const dir = await makeDir('deletion-intent-unknown')
+    const result = await harness({ sessions: [header('known', dir, 100)] })
+    await result.registry.beginSessionDeletion(brandString<SessionId>('unknown'))
+    expect(storedState(result.pool).pendingMutation).toBeUndefined()
+    await result.fiber.dispose()
+  })
+
+  it('does not resolve an in-flight intent from an unrelated operation', async () => {
+    const dir = await makeDir('deletion-intent-in-flight')
+    const result = await harness({ sessions: [header('kept', dir, 100), header('other', dir, 200)] })
+    await result.registry.beginSessionDeletion(brandString<SessionId>('kept'))
+
+    // The guard is still held: a queued operation must leave the intent alone.
+    await result.registry.pinSession(brandString<SessionId>('other'))
+    expect(storedState(result.pool).pendingMutation).toEqual({ operation: 'delete-session', sessionId: 'kept' })
+
+    // Once the attempt settles, the next operation resolves it against the log.
+    result.registry.releaseSessionDeletion(brandString<SessionId>('kept'))
+    await result.registry.pinSession(brandString<SessionId>('kept'))
+    expect(storedState(result.pool).pendingMutation).toBeUndefined()
+    await result.fiber.dispose()
+  })
+
+  it('releases the in-flight guard without clearing the intent', async () => {
+    const dir = await makeDir('deletion-intent-release')
+    const result = await harness({ sessions: [header('kept', dir, 100)] })
+    const id = brandString<SessionId>('kept')
+    await result.registry.beginSessionDeletion(id)
+    result.registry.releaseSessionDeletion(id)
+
+    // A later registry operation now resolves the abandoned intent: the log is
+    // still stored, so only the marker goes and the accounting stays.
+    await result.registry.pinSession(id)
+    expect(storedState(result.pool).pendingMutation).toBeUndefined()
+    expect(result.registry.pinnedSessionIds).toEqual([id])
+    expect(result.registry.list()[0]!.sessionIds).toEqual(['kept'])
+    await result.fiber.dispose()
   })
 })
 
