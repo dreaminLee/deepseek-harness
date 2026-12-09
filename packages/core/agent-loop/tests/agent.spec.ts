@@ -42,6 +42,43 @@ function send(agent: Agent, text: string): void {
   agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
 }
 
+describe('Agent release for Session deletion', () => {
+  it('releases an idle Agent and refuses one that is running', async () => {
+    const adapter = new MockAdapter(['hang', textResponse('ok')])
+    const ctx = await harness(adapter)
+    const idleId = brandString<SessionId>('release-idle')
+    await ctx.agentLoop.create(idleId, { provider: 'mock', model: 'mock' })
+
+    await expect(ctx.parallel('session/releasing', { sessionId: idleId })).resolves.toBeUndefined()
+    expect(ctx.agents.get(idleId)).toBeUndefined()
+    // Releasing an id this factory no longer owns is a no-op.
+    await expect(ctx.parallel('session/releasing', { sessionId: idleId })).resolves.toBeUndefined()
+
+    const running = await ctx.agentLoop.create(brandString<SessionId>('release-running'), {
+      provider: 'mock', model: 'mock',
+    })
+    send(running, 'hold the turn open')
+    await vi.waitFor(() => { expect(running.status).toBe('running') })
+    const refusal = await ctx.parallel('session/releasing', { sessionId: running.id })
+      .catch((error: unknown) => error)
+    expect(refusal).toBeInstanceOf(AggregateError)
+    expect((refusal as AggregateError).errors.map(String).join(' ')).toContain('cannot be released for deletion')
+
+    // A stale teardown disposer must not delete a later registration for the
+    // same id: dispose the first handle after the replacement is registered.
+    const twiceId = brandString<SessionId>('release-twice')
+    const handle = await ctx.agents.create({ sessionId: twiceId, agentOptions: { provider: 'mock', model: 'mock' } })
+    await handle.dispose()
+    const replacement = await ctx.agents.create({ sessionId: twiceId, agentOptions: { provider: 'mock', model: 'mock' } })
+    await handle.dispose().catch(() => undefined)
+    await replacement.dispose()
+
+    running.cancel({ kind: 'user' })
+    await running.whenIdle()
+    await ctx.fiber.dispose()
+  })
+})
+
 describe('Agent', () => {
   it('idle inject() durably stages context without opening a turn', async () => {
     const adapter = new MockAdapter([textResponse('ok')])
