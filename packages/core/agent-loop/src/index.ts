@@ -49,7 +49,7 @@ function throwCollectedFailures(failures: readonly unknown[], message: string): 
 class FactoryOwnership {
   private accepting = true
   private readonly teardown = new AbortController()
-  private readonly liveAgents = new Set<() => Promise<void>>()
+  private readonly liveAgents = new Map<SessionId, () => Promise<void>>()
   private pendingWrappers = new Set<Promise<void>>()
 
   constructor(private readonly fiber: Context['fiber']) {}
@@ -64,9 +64,23 @@ class FactoryOwnership {
   }
 
   /** Track one live agent's shared teardown until it has run. */
-  track(dispose: () => Promise<void>): () => void {
-    this.liveAgents.add(dispose)
-    return () => { this.liveAgents.delete(dispose) }
+  track(sessionId: SessionId, dispose: () => Promise<void>): () => void {
+    this.liveAgents.set(sessionId, dispose)
+    return () => {
+      // A registration with the same id is rejected while this one is live, so
+      // a stale disposer cannot observe a replacement; the guard only keeps a
+      // late teardown from clearing a future entry if that rule ever changes.
+      /* v8 ignore next -- replacement by a live duplicate id is unreachable */
+      if (this.liveAgents.get(sessionId) === dispose) this.liveAgents.delete(sessionId)
+    }
+  }
+
+  /**
+   * Release one Session's agent by running its shared teardown.
+   * @param sessionId - the Session whose agent this factory created.
+   */
+  async release(sessionId: SessionId): Promise<void> {
+    await this.liveAgents.get(sessionId)?.()
   }
 
   /** Join one public create/resume continuation; factory dispose awaits its settlement. */
@@ -81,7 +95,7 @@ class FactoryOwnership {
     this.accepting = false
     this.teardown.abort(new Error('agent loop is not active'))
     const settlements = await Promise.allSettled([
-      ...[...this.liveAgents].map(dispose => dispose()),
+      ...[...this.liveAgents.values()].map(dispose => dispose()),
       ...this.pendingWrappers,
     ])
     const failures: unknown[] = []
@@ -218,6 +232,17 @@ export class AgentLoop extends Service {
     this.modelProjectionHandle = await ctx.sessionProjections.register(modelSelectionProjectionDefinition)
     this.inboxProjectionHandle = await ctx.sessionProjections.register(inboxProjectionDefinition)
     ctx.effect(() => ctx.agents.setFactory(this.factory), 'agentLoop.setFactory()')
+    // Deleting a Session releases its idle Agent first: the Agent's write
+    // handle is what keeps the log open, and this factory owns every teardown
+    // it handed out. Running work is never stopped here — the deletion caller
+    // checks activity first — and this guard covers a turn that starts in
+    // between those checks.
+    ctx.on('session/releasing', async ({ sessionId }) => {
+      if (ctx.agents.get(sessionId)?.status === 'running') {
+        throw new Error(`session "${sessionId}" is running and cannot be released for deletion`)
+      }
+      await ownership.release(sessionId)
+    })
     ctx.systemPrompt.variable('provider', context => context.modelSelection?.provider ?? context.agent?.options.provider)
     ctx.systemPrompt.variable('model', context => context.modelSelection?.model ?? context.agent?.options.model)
   }
@@ -322,7 +347,7 @@ export class AgentLoop extends Service {
         await Promise.all([unfollowOwner(), unfollowScope?.()])
       }
     }
-    const untrack = this.ownership.track(dispose)
+    const untrack = this.ownership.track(id, dispose)
     try {
       assertAgentOptions(agentOptions)
       ownerCtx.fiber.assertActive()
