@@ -28,6 +28,7 @@ export {
   SessionAlreadyOwnedError,
   SessionFormatUnsupportedError,
   SessionHandleClosedError,
+  SessionInUseError,
   SessionOwnershipLostError,
   SessionPersistenceCorruptionError,
   SessionPersistenceNotFoundError,
@@ -131,6 +132,16 @@ export interface SessionPersistenceListOptions {
   readonly signal?: AbortSignal
 }
 
+/** Options for {@link SessionPersistence.delete}. */
+export interface SessionPersistenceDeleteOptions {
+  /**
+   * Optional cancellation observed before destructive work starts. Once the
+   * backend commits its visibility flip the removal always completes, so a
+   * late abort cannot leave a half-deleted session.
+   */
+  readonly signal?: AbortSignal
+}
+
 declare module '@deepseek-ai/cordis' {
   interface Context {
     sessionPersistence: SessionPersistence
@@ -146,6 +157,12 @@ declare module '@deepseek-ai/cordis' {
  * current-format records only and refuse unknown vocabulary fail-closed.
  * `append` persists best-effort; `flush` — per handle or service-wide — is
  * the durability barrier.
+ *
+ * Deletion removes one Session's identity and its reachable log; it removes a
+ * whole session, never part of one, and the append-only guarantees above hold
+ * until a delete commits. Bytes a backend keeps after that — shared with other
+ * Sessions or retained by its format, as SQLite does until an offline rebuild —
+ * are backend-owned and unreachable through this seam.
  *
  * Visibility: a created session is observable through `stat`/`list`/`open`
  * in this process from the moment `create` resolves, even while a backend
@@ -231,6 +248,37 @@ export abstract class SessionPersistence extends Service {
    * @returns one snapshot per stored session.
    */
   abstract list(options?: SessionPersistenceListOptions): Promise<readonly SessionPersistenceSnapshot[]>
+
+  /**
+   * Permanently remove one stored session's identity and reachable log.
+   *
+   * The call behaves like a write open that never returns a handle: it claims
+   * in-process write ownership and the backend's cross-process write lease,
+   * then removes the session under both. It never decodes the log, so a
+   * damaged or unsupported artifact stays deletable.
+   *
+   * Visibility: once this resolves, later `stat` calls return `undefined`,
+   * `list` omits the session, and `open` rejects with
+   * {@link SessionPersistenceNotFoundError} — in this process and in every
+   * other process on the same storage. A read already in flight returns a
+   * valid committed prefix or the not-found error, never a corruption error.
+   *
+   * Durability: a resolved delete is the deletion barrier. Re-creating the
+   * same id afterwards is legal and must never reuse the deleted session's
+   * revision.
+   *
+   * @param id - the stored session to remove.
+   * @param options - optional cancellation observed before destructive work.
+   * @returns `true` when this call removed a session that was visible at call
+   *   time; `false` when no durable session existed. A create that still owns
+   *   the id throws {@link SessionAlreadyOwnedError} instead. Deleting twice is
+   *   idempotent.
+   * @throws {SessionAlreadyOwnedError} when this process or another one holds
+   *   the session's write ownership or lease.
+   * @throws {SessionInUseError} when this backend instance still has handles
+   *   open for the session; close them first.
+   */
+  abstract delete(id: SessionId, options?: SessionPersistenceDeleteOptions): Promise<boolean>
 }
 
 export default SessionPersistence

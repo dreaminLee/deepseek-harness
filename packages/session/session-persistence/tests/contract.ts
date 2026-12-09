@@ -21,6 +21,7 @@ import {
   SessionAlreadyOwnedError,
   SessionFormatUnsupportedError,
   SessionHandleClosedError,
+  SessionInUseError,
   SessionPersistenceNotFoundError,
   SessionReadOnlyError,
 } from '../src/index.ts'
@@ -136,8 +137,14 @@ function secondTurn(startSeq = 6): SessionEvent[] {
  * fresh backend over fresh, empty storage each call.
  * @param name - suite label, e.g. `jsonl-none` / `sqlite`.
  * @param make - factory producing one fresh {@link ContractBackend} per test.
+ * @param capabilities - backend features the suite may exercise; `delete`
+ *   defaults to supported.
  */
-export function runPersistenceContract(name: string, make: () => Promise<ContractBackend>): void {
+export function runPersistenceContract(
+  name: string,
+  make: () => Promise<ContractBackend>,
+  capabilities: { readonly delete?: boolean } = {},
+): void {
   describe(`SessionPersistence contract: ${name}`, () => {
     it('round-trips through one write handle: append, self-read, offset/length defaults', async () => {
       const { persistence, dispose } = await make()
@@ -610,6 +617,127 @@ export function runPersistenceContract(name: string, make: () => Promise<Contrac
       } finally {
         await dispose()
       }
+    })
+
+    if (capabilities.delete !== false) describe('delete', () => {
+      it('removes every read path and treats absence as success', async () => {
+        const { persistence, dispose } = await make()
+        try {
+          const m = meta('deleted', '/work')
+          const writer = await persistence.create(m)
+          await writer.append(oneTurnLog())
+          await writer.close()
+
+          await expect(persistence.delete(m.id)).resolves.toBe(true)
+          expect(await persistence.stat(m.id)).toBeUndefined()
+          expect(await persistence.list()).toEqual([])
+          await expect(persistence.open(m.id, 'read')).rejects.toBeInstanceOf(SessionPersistenceNotFoundError)
+          await expect(persistence.open(m.id, 'write')).rejects.toBeInstanceOf(SessionPersistenceNotFoundError)
+
+          // Retrying a committed deletion is a no-op, and an id that never
+          // existed is reported as nothing removed rather than as an error.
+          await expect(persistence.delete(m.id)).resolves.toBe(false)
+          await expect(persistence.delete(brandString<SessionId>('never-stored'))).resolves.toBe(false)
+        } finally {
+          await dispose()
+        }
+      })
+
+      it('is durable across a fresh instance and gives a re-created id a new revision', async () => {
+        const backend = await make()
+        try {
+          const m = meta('deleted-durable', '/work')
+          const writer = await backend.persistence.create(m)
+          await writer.append(oneTurnLog())
+          const before = await backend.persistence.stat(m.id)
+          await writer.close()
+          await expect(backend.persistence.delete(m.id)).resolves.toBe(true)
+
+          const reopened = await backend.reopen?.()
+          if (reopened !== undefined) {
+            try {
+              expect(await reopened.persistence.stat(m.id)).toBeUndefined()
+              expect((await reopened.persistence.list()).some(row => row.header.id === m.id)).toBe(false)
+              await expect(reopened.persistence.open(m.id, 'read'))
+                .rejects.toBeInstanceOf(SessionPersistenceNotFoundError)
+            } finally {
+              await reopened.dispose()
+            }
+          }
+
+          // The identity is reusable, and no consumer may mistake the new
+          // session for the deleted one by comparing revisions.
+          const again = await backend.persistence.create(meta('deleted-durable', '/work'))
+          await again.append(oneTurnLog())
+          const after = await backend.persistence.stat(m.id)
+          expect(after).toBeDefined()
+          expect(after?.revision).not.toBe(before?.revision)
+          await again.close()
+        } finally {
+          await backend.dispose()
+        }
+      })
+
+      it('refuses while a write handle owns the session and succeeds after close', async () => {
+        const { persistence, dispose } = await make()
+        try {
+          const m = meta('deleted-owned')
+          const writer = await persistence.create(m)
+          await expect(persistence.delete(m.id)).rejects.toBeInstanceOf(SessionAlreadyOwnedError)
+          await writer.append(oneTurnLog())
+          await expect(persistence.delete(m.id)).rejects.toBeInstanceOf(SessionAlreadyOwnedError)
+          await writer.close()
+          await expect(persistence.delete(m.id)).resolves.toBe(true)
+        } finally {
+          await dispose()
+        }
+      })
+
+      it('refuses while this instance still serves a read handle', async () => {
+        const { persistence, dispose } = await make()
+        try {
+          const m = meta('deleted-reader', '/work')
+          const writer = await persistence.create(m)
+          await writer.append(oneTurnLog())
+          await writer.close()
+
+          const reader = await persistence.open(m.id, 'read')
+          await expect(persistence.delete(m.id)).rejects.toBeInstanceOf(SessionInUseError)
+          await reader.close()
+          await expect(persistence.delete(m.id)).resolves.toBe(true)
+        } finally {
+          await dispose()
+        }
+      })
+
+      it('reports false for a session that never materialized', async () => {
+        const { persistence, dispose } = await make()
+        try {
+          const m = meta('deleted-pending')
+          const handle = await persistence.create(m)
+          await handle.close()
+          await expect(persistence.delete(m.id)).resolves.toBe(false)
+        } finally {
+          await dispose()
+        }
+      })
+
+      it('observes cancellation before destructive work', async () => {
+        const { persistence, dispose } = await make()
+        try {
+          const m = meta('deleted-abort', '/work')
+          const writer = await persistence.create(m)
+          await writer.append(oneTurnLog())
+          await writer.close()
+
+          const abort = new AbortController()
+          abort.abort(new Error('deletion cancelled'))
+          await expect(persistence.delete(m.id, { signal: abort.signal })).rejects.toThrow('deletion cancelled')
+          expect(await persistence.stat(m.id)).toBeDefined()
+        } finally {
+          await dispose()
+        }
+      })
     })
   })
 }

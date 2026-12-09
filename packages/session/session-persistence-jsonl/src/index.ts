@@ -14,25 +14,29 @@ import {
   sessionFormatCatalog,
 } from '@deepseek-ai/dsh-session-format-catalog'
 import { readdirSync, type Dirent } from 'node:fs'
-import { open, mkdir, readdir, realpath, link, rm, stat, truncate } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { open, mkdir, readdir, realpath, link, rename, rm, stat, truncate } from 'node:fs/promises'
+import { dirname, join, resolve, sep } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { scheduler } from 'node:timers/promises'
-import { createHash, randomBytes } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import pLimit, { type LimitFunction } from 'p-limit'
+import { HarnessError } from '@deepseek-ai/dsh-llm'
 import {
   SessionPersistence, SessionFormatUnsupportedError,
   SessionPersistenceCorruptionError,
   SessionAlreadyExistsError, SessionPersistenceNotFoundError,
+  SessionInUseError,
   assertStoredId, materializeCreateHeader, sessionFormatVersionRefusal, validateStoredEvents,
   type SessionAccess, type SessionHandle,
   type SessionHandleReadResult,
-  type SessionLocation, type SessionPersistenceCreateOptions,
+  type SessionLocation, type SessionPersistenceCreateOptions, type SessionPersistenceDeleteOptions,
   type SessionPersistenceListOptions, type SessionPersistenceOpenOptions,
   type SessionPersistenceSnapshot, type SessionPersistenceStatOptions,
   type SessionPersistenceRevision as PersistenceRevision,
 } from '@deepseek-ai/dsh-session-persistence'
-import { JsonlBackendTracker, JsonlSessionHandle, type StorageHandleState } from './storage.ts'
+import {
+  JsonlBackendTracker, JsonlSessionHandle, type CurrentLogResolution, type StorageHandleState,
+} from './storage.ts'
 import { SessionWriteLease } from './lease.ts'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { SESSION_FORMAT_VERSION, SessionLogOffset } from '@deepseek-ai/dsh-session'
@@ -102,6 +106,22 @@ export const JsonlCompressionSchema: z<JsonlCompression> = z.union([
 
 /** Default maximum listing filesystem operations in flight per backend. */
 const DEFAULT_LIST_CONCURRENCY = 3
+
+/**
+ * Name prefix of a session directory whose deletion committed but whose bytes
+ * are still being removed. A tombstone keeps every generation hidden at once
+ * and is retired by the best-effort removal or a later sweep.
+ */
+const TOMBSTONE_PREFIX = '.dsh-deleted-'
+/**
+ * Marker written inside a tombstone before the rename. Classification never
+ * relies on the name alone: a directory whose name happens to use the reserved
+ * prefix but carries no marker stays a session and is never swept.
+ */
+const TOMBSTONE_MARKER = '.dsh-tombstone'
+
+/** Internal scheduling limit, not deployment configuration: tombstones retired per listing. */
+const TOMBSTONE_SWEEP_BATCH = 8
 
 /** Plugin config for the JSONL backend's root, physical encoding, and listing concurrency. */
 export interface Config {
@@ -378,6 +398,12 @@ export class JsonlSessionPersistence extends SessionPersistence {
   private listedHeaders = new Map<string, ListedHeader>()
   /** One joinable decode/migration operation per selected historical Session file revision. */
   private readonly migrationPreparations = new Map<SessionId, MigrationPreparation>()
+  /**
+   * Committed deletion tombstones this backend has seen but not yet removed.
+   * A tombstone is already invisible; this set only drives best-effort cleanup
+   * after an interrupted or failed physical removal.
+   */
+  private readonly tombstones = new Set<string>()
 
   /**
    * @param ctx - context used for scoped diagnostics and filesystem reads.
@@ -462,6 +488,15 @@ export class JsonlSessionPersistence extends SessionPersistence {
   async create(header: SessionHeader, options?: SessionPersistenceCreateOptions): Promise<SessionHandle> {
     options?.signal?.throwIfAborted()
     const snapshot = materializeCreateHeader(header)
+    // The encoded id is the directory name, and the tombstone prefix is how
+    // listings find deleted artifacts: a session named like one would be hidden
+    // from every list and physically removed by the next sweep.
+    if (encodeSegment(snapshot.id).startsWith(TOMBSTONE_PREFIX)) {
+      throw new HarnessError(
+        `session id "${snapshot.id}" is reserved: ids starting with "${TOMBSTONE_PREFIX}" name deletion tombstones`,
+        'SESSION_ID_RESERVED',
+      )
+    }
     const seed = options?.parentSource?.events
     // Fail fast on a seeded/cut mismatch with the exact refusal the header
     // line encoder enforces at materialization.
@@ -663,7 +698,154 @@ export class JsonlSessionPersistence extends SessionPersistence {
       if (!listed.has(id)) snapshots.push({ header: entry.header, revision: entry.revision })
     }
     signal?.throwIfAborted()
+    // A committed tombstone is already invisible; retire its bytes without
+    // making this listing wait on a possibly large removal.
+    if (this.tombstones.size > 0) {
+      // The sweep reports each directory's own failure; it never rejects.
+      void this.sweepTombstones()
+    }
     return snapshots
+  }
+
+  /**
+   * Remove one stored session's entire artifact directory.
+   *
+   * The session directory is renamed to a tombstone first, so the visibility
+   * flip hides every generation in one atomic step; the bytes are then removed
+   * best-effort and any leftover is retired by a later listing. The call never
+   * decodes the log, so a damaged or unsupported artifact remains deletable.
+   * @param id - the stored session to remove.
+   * @param options - optional cancellation observed before destructive work.
+   * @returns whether a session visible at call time was removed.
+   * @throws {SessionAlreadyOwnedError} when a write handle or another process
+   *   holds the session's ownership.
+   * @throws {SessionInUseError} when this process still has open handles for it.
+   */
+  async delete(id: SessionId, options?: SessionPersistenceDeleteOptions): Promise<boolean> {
+    options?.signal?.throwIfAborted()
+    await this.ensureRootEncoding()
+    options?.signal?.throwIfAborted()
+    // Claim before probing: a created-but-unmaterialized session has no
+    // artifact yet, but its creator still owns the identity and would
+    // materialize the log later, so absence alone cannot mean "nothing to do".
+    this.tracker.claimWrite(id)
+    let lease: SessionWriteLease | undefined
+    let removed = false
+    try {
+      this.assertNoOpenHandles(id)
+      // Probe before leasing: acquiring the lease creates the session
+      // directory, and a delete must never publish an identity that never
+      // existed.
+      const probe = await this.findLog(id, options?.signal)
+      if (probe !== undefined) {
+        const dir = dirname(probe.currentPath)
+        lease = await this.acquireLease(id, undefined, dir)
+        // Before the lease the selection may have moved: a creator may have
+        // materialized the session, or another process may have deleted it.
+        const selected = await this.findLog(id, options?.signal)
+        if (selected !== undefined) {
+          options?.signal?.throwIfAborted()
+          await this.retireSessionDirectory(id, dir)
+          removed = true
+        }
+      }
+    } catch (error) {
+      /* v8 ignore next -- typed backends and fs reject with Error */
+      const failure = error instanceof Error ? error : new Error(String(error))
+      let releaseFailure: Error | undefined
+      try {
+        await lease?.release()
+      } catch (raw: unknown) {
+        /* v8 ignore next -- lock releases reject with Error */
+        releaseFailure = raw instanceof Error ? raw : new Error(String(raw))
+      }
+      this.tracker.releaseClaim(id)
+      if (releaseFailure !== undefined) {
+        throw new AggregateError([failure, releaseFailure], `session "${id}": delete failed and its lock release failed`)
+      }
+      throw failure
+    }
+    // A failed release cannot undo the committed deletion, which is the
+    // outcome the caller asked for; keep it a logged warning.
+    try {
+      await lease?.release()
+    } catch (error: unknown) {
+      this.ctx.logger.warn(`session "${id}": deleted, but its write lock could not be released: ${String(error)}`)
+    }
+    this.tracker.releaseClaim(id)
+    return removed
+  }
+
+  /**
+   * Retire artifact directories left by an interrupted or failed deletion.
+   * @returns how many tombstone directories this pass removed.
+   */
+  async sweepTombstones(): Promise<number> {
+    let removed = 0
+    for (const tombstone of [...this.tombstones].slice(0, TOMBSTONE_SWEEP_BATCH)) {
+      try {
+        await rm(tombstone, { recursive: true, force: true })
+        this.tombstones.delete(tombstone)
+        removed += 1
+      } catch (error: unknown) {
+        this.ctx.logger.warn(
+          `session-persistence-jsonl: deleted Session artifact "${tombstone}" could not be removed yet: ${String(error)}`,
+        )
+      }
+    }
+    return removed
+  }
+
+  /** Refuse deletion while this instance still serves the session through a handle. */
+  private assertNoOpenHandles(id: SessionId): void {
+    for (const handle of this.tracker.openHandles) {
+      if (handle.id === id) throw new SessionInUseError(id)
+    }
+  }
+
+  /**
+   * Rename one session directory to a tombstone, then remove its bytes.
+   * @param id - the session the directory belongs to.
+   * @param dir - the resolved session directory.
+   */
+  private async retireSessionDirectory(id: SessionId, dir: string): Promise<void> {
+    const parent = dirname(dir)
+    const tombstone = join(parent, `${TOMBSTONE_PREFIX}${randomUUID()}`)
+    // The marker is durable before the atomic flip, so a listing can tell a real
+    // tombstone from a session that merely reuses the prefix in its id.
+    const marker = await open(join(dir, TOMBSTONE_MARKER), 'w', 0o600)
+    try {
+      await marker.writeFile(id)
+      await marker.sync()
+    } finally {
+      await marker.close()
+    }
+    /* v8 ignore start -- Windows namespace operations are write-through. */
+    if (process.platform !== 'win32') await this.syncDirPosix(dir)
+    /* v8 ignore stop */
+    await rename(dir, tombstone)
+    /* v8 ignore start -- POSIX coverage exercises the directory fsync; Windows namespace operations are write-through. */
+    if (process.platform !== 'win32') await this.syncDirPosix(parent)
+    /* v8 ignore stop */
+    this.forgetSessionArtifacts(id, dir)
+    try {
+      await rm(tombstone, { recursive: true, force: true })
+    } catch (error: unknown) {
+      this.tombstones.add(tombstone)
+      this.ctx.logger.warn(
+        `session "${id}": deleted, but its artifact directory could not be removed yet: ${String(error)}`,
+      )
+    }
+  }
+
+  /** Drop every in-memory trace of one session's artifact directory. */
+  private forgetSessionArtifacts(id: SessionId, dir: string): void {
+    this.coldLogMemo.delete(id)
+    this.migrationPreparations.delete(id)
+    const prefix = dir + sep
+    for (const path of [...this.listedHeaders.keys()]) {
+      if (path.startsWith(prefix)) this.listedHeaders.delete(path)
+    }
   }
 
   // --- handle-facing storage internals (package-private via the handle class below) ---
@@ -905,15 +1087,29 @@ export class JsonlSessionPersistence extends SessionPersistence {
    */
   async readStoredLog(path: string, expectedId: SessionId, signal?: AbortSignal): Promise<CurrentStoredLog> {
     signal?.throwIfAborted()
-    const probe = fileRevision(await stat(path, { bigint: true }))
+    let probe: PersistenceRevision
+    try {
+      probe = fileRevision(await stat(path, { bigint: true }))
+    } catch (error) {
+      // The selected artifact can vanish between selection and this read, for
+      // example when another process deletes the session; absence is the
+      // documented outcome, never a raw filesystem error.
+      if (isENOENT(error)) throw new SessionPersistenceNotFoundError(expectedId)
+      throw error
+    }
     const memoized = this.coldLogMemo.get(expectedId)
     if (memoized?.status === 'current' && memoized.revision === probe) {
       this.coldLogMemo.delete(expectedId)
       this.coldLogMemo.set(expectedId, memoized)
       return memoized
     }
-    const { bytes, identity } = await readStableJsonlFile(path, signal)
-    return this.decodeStoredLog(path, expectedId, bytes, fileRevision(identity), signal)
+    try {
+      const { bytes, identity } = await readStableJsonlFile(path, signal)
+      return await this.decodeStoredLog(path, expectedId, bytes, fileRevision(identity), signal)
+    } catch (error) {
+      if (isENOENT(error)) throw new SessionPersistenceNotFoundError(expectedId)
+      throw error
+    }
   }
 
   /** Decode and memoize one already-stable current physical snapshot. */
@@ -990,15 +1186,17 @@ export class JsonlSessionPersistence extends SessionPersistence {
    * Resolve a session's current-generation log path.
    * @param id - the stored session to locate.
    * @param signal - optional cancellation for the directory scans.
-   * @returns the current artifact path, or `undefined` while only a historical generation exists.
+   * @returns the current artifact, `historical` while only a migration-required
+   *   generation exists, or `absent` when the session was never stored or was
+   *   deleted.
    */
-  async resolveCurrentLog(id: SessionId, signal?: AbortSignal): Promise<string | undefined> {
+  async resolveCurrentLog(id: SessionId, signal?: AbortSignal): Promise<CurrentLogResolution> {
     await this.ensureRootEncoding()
     signal?.throwIfAborted()
     const selected = await this.findLog(id, signal)
-    if (selected === undefined) return undefined
-    if (selected.sourceVersion === SESSION_FORMAT_VERSION) return selected.sourcePath
-    if (selected.sourceVersion < SESSION_FORMAT_VERSION) return undefined
+    if (selected === undefined) return { kind: 'absent' }
+    if (selected.sourceVersion === SESSION_FORMAT_VERSION) return { kind: 'current', path: selected.sourcePath }
+    if (selected.sourceVersion < SESSION_FORMAT_VERSION) return { kind: 'historical' }
     const reason = sessionFormatVersionRefusal(id, selected.sourceVersion)
     throw new SessionFormatUnsupportedError(
       `${reason} (raw log: ${selected.sourcePath})`,
@@ -1806,6 +2004,18 @@ export class JsonlSessionPersistence extends SessionPersistence {
     }
   }
 
+  /** Whether a prefixed directory is a deletion tombstone rather than a session that reuses the prefix. */
+  private async hasTombstoneMarker(dir: string): Promise<boolean> {
+    try {
+      await stat(join(dir, TOMBSTONE_MARKER))
+      return true
+    } catch (error: unknown) {
+      if (isENOENT(error)) return false
+      /* v8 ignore next -- a non-ENOENT stat failure is a storage fault the listing propagates. */
+      throw error
+    }
+  }
+
   /** List session-owned directories and reject the obsolete flat-file layout. */
   private async listSessionDirs(project: string, signal?: AbortSignal): Promise<string[]> {
     signal?.throwIfAborted()
@@ -1814,7 +2024,18 @@ export class JsonlSessionPersistence extends SessionPersistence {
     const legacy = entries.find(entry =>
       entry.isFile() && (entry.name.endsWith('.jsonl') || entry.name.endsWith('.jsonl.zstd')))
     if (legacy !== undefined) throw this.legacyLayout(join(project, legacy.name))
-    return entries.filter(entry => entry.isDirectory()).map(entry => join(project, entry.name))
+    const dirs: string[] = []
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue
+      const path = join(project, entry.name)
+      if (entry.name.startsWith(TOMBSTONE_PREFIX) && await this.hasTombstoneMarker(path)) {
+        // A committed deletion is already invisible; only its bytes remain.
+        this.tombstones.add(path)
+        continue
+      }
+      dirs.push(path)
+    }
+    return dirs
   }
 
   /** Reject a root that already belongs to the other physical encoding. */
