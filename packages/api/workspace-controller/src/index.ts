@@ -18,6 +18,8 @@ import type {
   WorkspaceCreateRequest,
   WorkspaceCreateValue,
   WorkspaceDeleteRequest,
+  WorkspaceDeleteSessionRequest,
+  WorkspaceDeleteSessionValue,
   WorkspaceDeleteValue,
   WorkspaceFollowFrame,
   WorkspaceId,
@@ -171,6 +173,23 @@ export class WorkspaceController extends TypertRemoteService {
   @Remote('unarchiveSession')
   unarchiveSession(request: WorkspaceUnarchiveSessionRequest): Promise<WorkspaceArchiveValue> {
     return this.commands.unarchiveSession(request)
+  }
+
+  /**
+   * Permanently delete one Session and its subagent-origin descendants.
+   *
+   * Refused as `workspace/session-active` without a write while any target
+   * still runs work, as `session/live` when a target cannot be released, as
+   * `session/in-use` when a reader or write lease still holds it,
+   * as `session/delete-failed` when its log cannot be removed, and as
+   * `session/delete-partial` naming what was already removed when a later
+   * target fails.
+   * @param request - Session identity to delete.
+   * @returns every Session identity this call removed, descendants first.
+   */
+  @Remote('deleteSession')
+  deleteSession(request: WorkspaceDeleteSessionRequest): Promise<WorkspaceDeleteSessionValue> {
+    return this.commands.deleteSession(request)
   }
 
   /**

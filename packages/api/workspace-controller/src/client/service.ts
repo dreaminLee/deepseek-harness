@@ -18,6 +18,22 @@ export class WorkspaceCreateError extends Error {
 }
 
 /**
+ * Deletion failed on the Host. `rpcError.code` distinguishes a Session that
+ * still runs work (`workspace/session-active`, whose details name what runs),
+ * an unreleasable one, a held reader or write lease (`session/in-use`), a
+ * blocked pre-cleanup, a storage failure (`session/delete-failed`), a partial
+ * removal, and a carrier fault.
+ */
+export class SessionDeleteError extends Error {
+  override readonly name = 'SessionDeleteError'
+
+  /** @param rpcError - Host business or folded carrier failure. */
+  constructor(readonly rpcError: RemoteFailure) {
+    super(`session delete failed: ${rpcError.code}: ${rpcError.message}`)
+  }
+}
+
+/**
  * Archive failed on the Host. `rpcError.code` distinguishes the active-session
  * refusals (`workspace/session-active` for one Session and
  * `workspace/sessions-active` for a Workspace's Sessions, whose details name
@@ -91,6 +107,12 @@ export interface IWorkspaces {
    * @param sessionId - Session to unarchive.
    */
   unarchiveSession(sessionId: SessionId): Promise<void>
+  /**
+   * Permanently delete a Session and its subagent descendants.
+   * @param sessionId - Session to delete.
+   * @returns every removed Session identity.
+   */
+  deleteSession(sessionId: SessionId): Promise<readonly SessionId[]>
   /**
    * Archive every unarchived Session of one Workspace, keeping the Workspace.
    * @param workspaceId - Workspace whose Sessions are archived.
@@ -167,6 +189,12 @@ export class WorkspaceController extends Service implements IWorkspaces {
   async archiveSession(sessionId: SessionId, options: { readonly stopActivity?: boolean } = {}): Promise<void> {
     const result = await this.model.archiveSession(sessionId, options)
     if (!result.ok) throw new WorkspaceArchiveError(result.error)
+  }
+
+  async deleteSession(sessionId: SessionId): Promise<readonly SessionId[]> {
+    const result = await this.model.deleteSession(sessionId)
+    if (!result.ok) throw new SessionDeleteError(result.error)
+    return result.value.deletedSessionIds
   }
 
   async unarchiveSession(sessionId: SessionId): Promise<void> {

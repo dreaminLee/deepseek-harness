@@ -1101,3 +1101,27 @@ describe('sessions.prompt synchronous rejection', () => {
     await ctx.fiber.dispose()
   })
 })
+
+describe('session deletion notice', () => {
+  it('removes the API row when a cold Session is deleted', async () => {
+    const ctx = new Context()
+    try {
+      await ctx.plugin(SessionStore)
+      await ctx.plugin(PersistedSessionDataService)
+      await ctx.plugin(SessionProjectionRegistry)
+      await ctx.plugin(AgentRegistry)
+      providePersistence(ctx, { list: async () => [], stat: async () => undefined, inspect: async () => undefined })
+      await createSessionTestRemote(ctx, {
+        defaultModelSelection: () => ({ provider: 'p', model: 'm' }),
+        cwd: '/tmp',
+      })
+      const removed: SessionId[] = []
+      ctx.on('api-session/removed', (id) => { removed.push(id) })
+      const id = sid('cold-deleted')
+      ctx.emit('session/deleted', { sessionId: id })
+      expect(removed).toEqual([id])
+    } finally {
+      await ctx.fiber.dispose()
+    }
+  })
+})

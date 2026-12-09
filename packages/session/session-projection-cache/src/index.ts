@@ -350,6 +350,13 @@ export class SessionProjectionCache extends Service {
       this.dirty.delete(session)
     })
 
+    // A deleted Session never returns under this identity. Drop its checkpoint
+    // so a later Session reusing the id cannot collide with stale rows, and so
+    // the store does not keep a record for a Session that cannot be listed.
+    this.ctx.on('session/deleted', ({ sessionId }) => {
+      void this.forget(sessionId)
+    })
+
     // With the plugin (their sessions outlive the cache): clear pending
     // timers and stop accepting new work. The domain-close effect registered
     // in init runs after this disposer and drains already-queued writes, so
@@ -394,6 +401,20 @@ export class SessionProjectionCache extends Service {
       throw new TypeError('projection checkpoint is not losslessly JSON-serializable (a unit state violates the plain-JSON contract)')
     }
     await this.requireTable().put(id, { identity, rows: detached as CheckpointRecord['rows'] })
+  }
+
+  /**
+   * Drop one deleted Session's checkpoint.
+   * @param sessionId - the deleted Session.
+   */
+  private async forget(sessionId: SessionId): Promise<void> {
+    try {
+      await this.requireTable().delete(sessionId)
+    } catch (error: unknown) {
+      // Best effort: a retained record is unreadable for a re-created identity
+      // (its lifecycle check fails), so the Session is still gone from every list.
+      this.ctx.logger.warn(`session projection cache: could not drop '${sessionId}': ${String(error)}`)
+    }
   }
 
   private requireTable(): KvTable<SessionId, CheckpointRecord> {

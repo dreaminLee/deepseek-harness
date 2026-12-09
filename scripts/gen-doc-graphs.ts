@@ -758,6 +758,14 @@ const SERVICE_ROLES: ServiceRole[] = [
     note: 'Owns WorkspaceId-branded records over the domain facility; stable sessionIds accounts drive Host RPC and GUI projections.',
   },
   {
+    key: 'sessionDeletion',
+    pkg: 'workspace',
+    title: 'Session deletion orchestration',
+    mode: 'service',
+    consumers: ['api-workspace-controller'],
+    note: 'Refuses an active or unreleasable Session, releases idle runtime state, runs each subsystem\'s pre-cleanup, then deletes the stored log and the Workspace accounting.',
+  },
+  {
     key: 'sessionQuery',
     pkg: 'session-query',
     title: 'Session reads, traces, filters, and search',

@@ -11,6 +11,15 @@ import Storage from '@deepseek-ai/dsh-storage'
 import { DomainFacility } from '@deepseek-ai/dsh-storage-domain'
 import { RemoteError, type PeerId, type Principal, type RemoteInvocation } from '@deepseek-ai/dsh-typert-protocol'
 import WorkspaceRegistry from '@deepseek-ai/dsh-workspace'
+import {
+  SessionDeletionActiveError,
+  SessionDeletionBlockedError,
+  SessionDeletionFailedError,
+  SessionDeletionInProgressError,
+  SessionDeletionLiveError,
+  SessionDeletionPartialError,
+} from '@deepseek-ai/dsh-workspace/deletion'
+import type { SessionDeletion } from '@deepseek-ai/dsh-workspace/deletion'
 import type { WorkspaceId } from '@deepseek-ai/dsh-workspace/types'
 import RemoteAccessService, { type RemoteAccessCondition, type RemoteAccessRole } from '@deepseek-ai/dsh-api-remote-access'
 import WorkspaceController from '../src/index.ts'
@@ -650,5 +659,55 @@ describe('first-use Remote', () => {
     vi.spyOn(ctx.workspaceRegistry, 'initializeDefault').mockRejectedValueOnce(new Error('permission denied'))
     await expect(controller.initializeDefault(new AbortController().signal))
       .rejects.toThrow('permission denied')
+  })
+})
+
+describe('WorkspaceController deleteSession failure mapping', () => {
+  /** Provide a controllable deletion service on the harness context. */
+  function provideDeletion(ctx: Context, deleteSession: SessionDeletion['deleteSession']): void {
+    ctx.provide('sessionDeletion', { deleteSession } as never)
+  }
+
+  it('reports an unmounted deletion service distinctly', async () => {
+    const { controller } = await harness()
+    await expect(controller.deleteSession({ sessionId: brandString<SessionId>('no-service') }))
+      .rejects.toMatchObject({ code: 'session/delete-unsupported', details: { sessionId: 'no-service' } })
+  })
+
+  it('maps every orchestration failure to its stable Remote code', async () => {
+    const { controller, ctx } = await harness()
+    const sessionId = brandString<SessionId>('delete-map')
+    const deleteSession = vi.fn<SessionDeletion['deleteSession']>()
+    provideDeletion(ctx, deleteSession)
+
+    const cases: readonly [Error, string, Record<string, unknown>][] = [
+      [new SessionDeletionActiveError(sessionId, [{ kind: 'probe' }]), 'workspace/session-active',
+        { sessionId: 'delete-map', activity: [{ kind: 'probe' }] }],
+      [new SessionDeletionLiveError(sessionId, new Error('turn started')), 'session/live',
+        { sessionId: 'delete-map' }],
+      [new SessionDeletionInProgressError(sessionId), 'session/deletion-in-progress',
+        { sessionId: 'delete-map' }],
+      [new SessionDeletionBlockedError(sessionId, new Error('binding active')), 'session/deletion-blocked',
+        { sessionId: 'delete-map' }],
+      [new SessionDeletionFailedError(sessionId, 'in-use', new Error('held')), 'session/in-use',
+        { sessionId: 'delete-map' }],
+      [new SessionDeletionFailedError(sessionId, 'storage', new Error('disk')), 'session/delete-failed',
+        { sessionId: 'delete-map' }],
+      [new SessionDeletionPartialError(sessionId, [brandString<SessionId>('delete-child')], new Error('later')),
+        'session/delete-partial', { sessionId: 'delete-map', deletedSessionIds: ['delete-child'] }],
+    ]
+    for (const [failure, code, details] of cases) {
+      deleteSession.mockRejectedValueOnce(failure)
+      await expect(controller.deleteSession({ sessionId })).rejects.toMatchObject({ code, details })
+    }
+
+    // An unexpected failure is not re-labelled as a business error.
+    const sentinel = new Error('unexpected deletion failure')
+    deleteSession.mockRejectedValueOnce(sentinel)
+    await expect(controller.deleteSession({ sessionId })).rejects.toBe(sentinel)
+
+    // Success passes the removed identities through.
+    deleteSession.mockResolvedValueOnce({ deletedSessionIds: [sessionId] })
+    await expect(controller.deleteSession({ sessionId })).resolves.toEqual({ deletedSessionIds: [sessionId] })
   })
 })

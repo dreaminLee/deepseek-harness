@@ -264,6 +264,8 @@ export class WorkspaceRegistry extends Service {
   /** Bounds Session cwd resolutions across concurrent header indexing. */
   private readonly indexLimit: LimitFunction
   private readonly entities = new Map<WorkspaceId, WorkspaceEntity>()
+  /** Sessions whose deletion intent this process is currently driving. */
+  private readonly deleting = new Set<SessionId>()
   private readonly headers = new Map<SessionId, SessionHeader>()
   private readonly sessionPaths = new Map<SessionId, string>()
   private readonly missingSessionPaths = new Set<SessionId>()
@@ -611,6 +613,94 @@ export class WorkspaceRegistry extends Service {
   }
 
   /**
+   * Record that a Session's log is about to be deleted.
+   *
+   * Written before the log is removed so a crash between the log delete and the
+   * accounting cleanup is recoverable: startup sees the intent, finds the log
+   * gone, and finishes the cleanup. An id the registry does not account for
+   * writes nothing.
+   * @param sessionId - the Session being deleted.
+   */
+  beginSessionDeletion(sessionId: SessionId): Promise<void> {
+    return this.enqueueOperation(async () => {
+      const state = this.requireState()
+      const accounted = state.archivedSessionIds.includes(sessionId)
+        || state.pinnedSessionIds.includes(sessionId)
+        || [...this.requireTable().entries()].some(([, record]) => record.sessionIds.includes(sessionId))
+      if (!accounted) return
+      await this.setState({ ...state, pendingMutation: { operation: 'delete-session', sessionId } })
+      this.deleting.add(sessionId)
+    })
+  }
+
+  /**
+   * Release this process's in-flight guard for one deletion without touching
+   * the persisted intent. The orchestrator calls it after every attempt,
+   * successful or not: on success the accounting removal already released it,
+   * and on failure the intent must stay recoverable, so a later registry
+   * operation (or startup) can resolve it against the stored log.
+   * @param sessionId - the Session whose deletion attempt settled.
+   */
+  releaseSessionDeletion(sessionId: SessionId): void {
+    this.deleting.delete(sessionId)
+  }
+
+  /**
+   * Remove one session from every durable registry record: its single
+   * accounting slot, the archive set, and the pin set. This is the registry
+   * half of deleting a session, so it runs after the session log is gone and
+   * must stay idempotent.
+   *
+   * The header index entry is dropped in the same call, because that index is
+   * what keeps a removed session visible through `Workspace.sessionIds` even
+   * when its log no longer exists.
+   * @param sessionId - The session to remove.
+   * @returns whether durable registry state changed; an id the registry never
+   *   knew resolves `false` without writing.
+   */
+  removeSession(sessionId: SessionId): Promise<boolean> {
+    return this.enqueueOperation(async () => {
+      try {
+        const state = this.requireState()
+        const table = this.requireTable()
+        // Locate the accounting owner from the raw record: the filtered
+        // projection may already hide an id whose header is gone.
+        const owner = [...table.entries()].find(([, record]) => record.sessionIds.includes(sessionId))?.[0]
+        const wasArchived = state.archivedSessionIds.includes(sessionId)
+        const wasPinned = state.pinnedSessionIds.includes(sessionId)
+        // The log is already gone on every caller's path, so the in-memory
+        // header/cwd indexes must not keep serving it even when no accounting
+        // row named the id.
+        this.forgetHeaderIndex(sessionId)
+        if (owner === undefined && !wasArchived && !wasPinned) return false
+        if (owner !== undefined) await this.detachAccountedSession(owner, sessionId)
+        // Record the recoverable marker only after the accounting write committed:
+        // an interrupted cleanup below is finished on the next operation or at
+        // startup, while a failed accounting write leaves nothing behind.
+        await this.setState({ ...state, pendingMutation: { operation: 'remove-session', sessionId } })
+        this.forgetHeaderIndex(sessionId)
+        try {
+          await this.setState({
+            ...state,
+            pendingMutation: undefined,
+            archivedSessionIds: state.archivedSessionIds.filter(id => id !== sessionId),
+            pinnedSessionIds: state.pinnedSessionIds.filter(id => id !== sessionId),
+          })
+        } catch (error) {
+          // The accounting slot is gone and the projections already hide the
+          // session; the marker still names the cleanup, so report success.
+          this.ctx.logger.warn(
+            `session '${sessionId}' left the registry, but its session sets could not be cleaned: ${String(error)}`,
+          )
+        }
+        return true
+      } finally {
+        this.deleting.delete(sessionId)
+      }
+    })
+  }
+
+  /**
    * Whether a session is live, header-indexed, or present in a fresh
    * persistence listing. Only a definite miss returns false — a failing
    * `sessionPersistence.list()` propagates so storage faults never
@@ -791,6 +881,27 @@ export class WorkspaceRegistry extends Service {
     const state = this.requireState()
     const pending = state.pendingMutation
     if (pending === undefined) return
+    if (pending.operation === 'remove-session') {
+      await this.finishSessionRemoval(pending.sessionId)
+      return
+    }
+    if (pending.operation === 'delete-session') {
+      // An operation queued behind a deletion must not resolve its in-flight
+      // intent; only startup (no in-flight set) or an abandoned intent does.
+      if (this.deleting.has(pending.sessionId)) return
+      // The intent was written before the log removal. A log that is still
+      // there means the deletion never committed, so the accounting stays and
+      // only the marker goes; a missing log finishes the accounting cleanup.
+      // Unreadable state keeps the intent for a later attempt.
+      const stored = await this.sessionStoredState(pending.sessionId)
+      if (stored === 'unknown') return
+      if (stored === 'present') {
+        await this.setState({ ...this.requireState(), pendingMutation: undefined })
+        return
+      }
+      await this.finishSessionRemoval(pending.sessionId)
+      return
+    }
     if (state.workspaceIds.includes(pending.workspaceId)) {
       throw new Error(
         `workspace domain is inconsistent: pending ${pending.operation} workspace `
@@ -799,6 +910,65 @@ export class WorkspaceRegistry extends Service {
     }
     await this.requireTable().delete(pending.workspaceId)
     await this.setState({ ...state, pendingMutation: undefined })
+  }
+
+  /**
+   * The stored state a deletion intent is resolved against. An unreadable store
+   * is `unknown`: the cleanup must neither remove accounting for a Session
+   * whose log might exist nor drop the intent before it can be retried.
+   * @param sessionId - the Session the intent names.
+   * @returns present, absent, or unknown.
+   */
+  private async sessionStoredState(sessionId: SessionId): Promise<'present' | 'absent' | 'unknown'> {
+    try {
+      return await this.ctx.sessionPersistence.stat(sessionId) === undefined ? 'absent' : 'present'
+    } catch (error: unknown) {
+      this.ctx.logger.warn(
+        `session deletion intent for '${sessionId}' could not read the stored log: ${String(error)}`,
+      )
+      return 'unknown'
+    }
+  }
+
+  /** Finish an interrupted deletion's accounting cleanup and clear its marker. */
+  private async finishSessionRemoval(sessionId: SessionId): Promise<void> {
+    const owner = [...this.requireTable().entries()]
+      .find(([, record]) => record.sessionIds.includes(sessionId))?.[0]
+    if (owner !== undefined) await this.detachAccountedSession(owner, sessionId)
+    this.forgetHeaderIndex(sessionId)
+    await this.setState({
+      ...this.requireState(),
+      pendingMutation: undefined,
+      archivedSessionIds: this.requireState().archivedSessionIds.filter(id => id !== sessionId),
+      pinnedSessionIds: this.requireState().pinnedSessionIds.filter(id => id !== sessionId),
+    })
+  }
+
+  /** Drop one session's accounting slot from its owning Workspace record. */
+  private async detachAccountedSession(workspaceId: WorkspaceId, sessionId: SessionId): Promise<void> {
+    const entity = this.entities.get(workspaceId)
+    if (entity !== undefined) {
+      await entity.detachSession(sessionId)
+      return
+    }
+    // Startup recovery runs before entities are rebuilt, so write the record
+    // through the table directly.
+    // The owner was located from the same record moments earlier; filtering is
+    // idempotent, so a record rewritten meanwhile simply keeps its ids (only
+    // the timestamp moves) instead of needing a second lookup.
+    await this.requireTable().update(workspaceId, record => ({
+      ...record,
+      sessionIds: record.sessionIds.filter(id => id !== sessionId),
+      updatedAt: new Date().toISOString(),
+    }))
+  }
+
+  /** Drop one deleted session from the in-memory header and cwd indexes. */
+  private forgetHeaderIndex(id: SessionId): void {
+    this.headers.delete(id)
+    this.sessionPaths.delete(id)
+    this.missingSessionPaths.delete(id)
+    this.invalidSessionPaths.delete(id)
   }
 
   private async bootstrap(headers: readonly SessionHeader[]): Promise<void> {

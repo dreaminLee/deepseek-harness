@@ -961,3 +961,36 @@ describe('SessionProjectionCache summary reads', () => {
     expect(cache.cachedSnapshot(headerOf(brandString<SessionId>('summary-absent')), summaryKeys)).toBeUndefined()
   })
 })
+
+describe('SessionProjectionCache: deleted Sessions', () => {
+  it('drops the checkpoint of a deleted Session', async () => {
+    const { ctx, root } = await harness()
+    const id = brandString<SessionId>('deleted-cache')
+    const created = whenWritten(ctx, id)
+    await createLiveSession(ctx, { id })
+    await created
+    const path = recordPath(root, id)
+    await expect(readFile(path, 'utf8')).resolves.toContain('"record"')
+
+    ctx.emit('session/deleted', { sessionId: id })
+    await vi.waitFor(async () => {
+      await expect(readFile(path, 'utf8')).rejects.toMatchObject({ code: 'ENOENT' })
+    })
+  })
+
+  it('contains a failed checkpoint drop without affecting the deletion', async () => {
+    const { ctx } = await harness()
+    const id = brandString<SessionId>('delete-failure')
+    // The table write fails; the notice must be contained and logged.
+    const internal = ctx.sessionProjectionCache as never as {
+      table: { delete(key: SessionId): Promise<void> }
+    }
+    const drop = vi.spyOn(internal.table, 'delete').mockRejectedValueOnce(new Error('table write failed'))
+    const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+    ctx.emit('session/deleted', { sessionId: id })
+    await vi.waitFor(() => {
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('could not drop'))
+    })
+    expect(drop).toHaveBeenCalledWith(id)
+  })
+})

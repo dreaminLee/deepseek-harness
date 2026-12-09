@@ -40,6 +40,8 @@ export type WorkspaceRecord = z.infer<typeof workspaceRecord>
 const workspacePendingMutation = z.discriminatedUnion('operation', [
   z.object({ operation: z.literal('create'), workspaceId }),
   z.object({ operation: z.literal('delete'), workspaceId }),
+  z.object({ operation: z.literal('remove-session'), sessionId }),
+  z.object({ operation: z.literal('delete-session'), sessionId }),
 ])
 
 /**
@@ -75,7 +77,10 @@ export type WorkspaceDomainState = z.infer<typeof workspaceDomainState>
  */
 export const workspaceDomainSpec = defineDomain({
   name: 'workspace',
-  version: 2,
+  version: 4,
+  // v2 and v3 records and globals decode unchanged: this version only widens
+  // the transient pending-mutation marker with the `delete-session` operation.
+  compatibleVersions: [2, 3],
   global: {
     schema: workspaceDomainState,
     initial: { initialized: false, workspaceIds: [], archivedSessionIds: [], pinnedSessionIds: [] },

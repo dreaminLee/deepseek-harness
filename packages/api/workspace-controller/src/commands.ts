@@ -13,6 +13,14 @@ import {
   WorkspaceOrderInvalidError,
   WorkspaceUnknownSessionError,
 } from '@deepseek-ai/dsh-workspace'
+import {
+  SessionDeletionActiveError,
+  SessionDeletionBlockedError,
+  SessionDeletionFailedError,
+  SessionDeletionInProgressError,
+  SessionDeletionLiveError,
+  SessionDeletionPartialError,
+} from '@deepseek-ai/dsh-workspace/deletion'
 import { errorMessage } from '@deepseek-ai/dsh-error'
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol'
 import { workspaceView } from './feed.ts'
@@ -24,6 +32,8 @@ import type {
   WorkspaceCreateRequest,
   WorkspaceCreateValue,
   WorkspaceDeleteRequest,
+  WorkspaceDeleteSessionRequest,
+  WorkspaceDeleteSessionValue,
   WorkspaceDeleteValue,
   WorkspaceInsertBeforeRequest,
   WorkspaceInsertSessionBeforeRequest,
@@ -216,6 +226,79 @@ export class WorkspaceCommands {
     return {
       archivedSessionIds: [...this.ctx.workspaceRegistry.archivedSessionIds],
       newlyArchivedSessionIds: [...archived],
+    }
+  }
+
+  /**
+   * Delete one Session and its subagent-origin descendants.
+   *
+   * The orchestration lives in `ctx.sessionDeletion`: it refuses while any
+   * target still runs work, releases every target's idle runtime, runs each
+   * subsystem's pre-cleanup, removes the stored log, and finally drops the
+   * Workspace accounting. Nothing is deleted when a target is active, live, or
+   * blocked; a failure part-way names what was already removed.
+   * @param request - Session identity to delete.
+   * @returns every Session identity this call removed, descendants first.
+   */
+  async deleteSession(request: WorkspaceDeleteSessionRequest): Promise<WorkspaceDeleteSessionValue> {
+    const deletion = this.ctx.get('sessionDeletion')
+    if (deletion === undefined) {
+      throw new RemoteError(
+        'session/delete-unsupported',
+        'this deployment cannot delete sessions',
+        { sessionId: request.sessionId },
+      )
+    }
+    try {
+      const result = await deletion.deleteSession({ sessionId: request.sessionId })
+      return { deletedSessionIds: [...result.deletedSessionIds] }
+    } catch (error) {
+      if (error instanceof SessionDeletionActiveError) {
+        throw new RemoteError(
+          'workspace/session-active',
+          error.message,
+          { sessionId: error.sessionId, activity: error.activity },
+          { cause: error },
+        )
+      }
+      if (error instanceof SessionDeletionLiveError) {
+        throw new RemoteError('session/live', error.message, { sessionId: error.sessionId }, { cause: error })
+      }
+      if (error instanceof SessionDeletionInProgressError) {
+        throw new RemoteError(
+          'session/deletion-in-progress',
+          error.message,
+          { sessionId: error.sessionId },
+          { cause: error },
+        )
+      }
+      if (error instanceof SessionDeletionBlockedError) {
+        throw new RemoteError(
+          'session/deletion-blocked',
+          error.message,
+          { sessionId: error.sessionId },
+          { cause: error },
+        )
+      }
+      if (error instanceof SessionDeletionFailedError) {
+        // Nothing was deleted: in-use is retryable once the holder releases the
+        // Session, a storage failure is not.
+        throw new RemoteError(
+          error.reason === 'in-use' ? 'session/in-use' : 'session/delete-failed',
+          error.message,
+          { sessionId: error.sessionId },
+          { cause: error },
+        )
+      }
+      if (error instanceof SessionDeletionPartialError) {
+        throw new RemoteError(
+          'session/delete-partial',
+          error.message,
+          { sessionId: error.sessionId, deletedSessionIds: error.deletedSessionIds },
+          { cause: error },
+        )
+      }
+      throw error
     }
   }
 

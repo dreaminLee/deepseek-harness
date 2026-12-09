@@ -62,6 +62,26 @@ declare module '@deepseek-ai/dsh-typert-protocol' {
       readonly sessionId: SessionId
       readonly beforeSessionId?: SessionId
     }
+    /** The Session could not be released from the live runtime, so nothing was deleted. */
+    'session/live': { readonly sessionId: SessionId }
+    /** Another deletion already holds the Session. */
+    'session/deletion-in-progress': { readonly sessionId: SessionId }
+    /** A subsystem's pre-cleanup hook refused, so nothing was deleted. */
+    'session/deletion-blocked': { readonly sessionId: SessionId }
+    /** Nothing was deleted because the target's log could not be removed. */
+    'session/delete-failed': { readonly sessionId: SessionId }
+    /**
+     * Nothing was deleted because this process or another one still holds the
+     * Session (an open reader or write lease); retry once the holder releases it.
+     */
+    'session/in-use': { readonly sessionId: SessionId }
+    /** Part of the subtree was deleted before a later target failed. */
+    'session/delete-partial': {
+      readonly sessionId: SessionId
+      readonly deletedSessionIds: readonly SessionId[]
+    }
+    /** This deployment mounts no Session-deletion service. */
+    'session/delete-unsupported': { readonly sessionId: SessionId }
     /** The verb needs an interaction the composed backend does not serve. */
     'directory-picker/unavailable': { readonly capability: string }
     /** The target is not fully qualified, or the backend cannot list it. */
@@ -139,6 +159,20 @@ export interface WorkspaceArchiveSessionRequest {
 /** Session requested for restoration from the archived Session list. */
 export interface WorkspaceUnarchiveSessionRequest {
   readonly sessionId: SessionId
+}
+
+/**
+ * Session requested for permanent deletion. Its subagent-origin descendants
+ * are deleted with it; ordinary forks and side conversations are independent
+ * Sessions and stay.
+ */
+export interface WorkspaceDeleteSessionRequest {
+  readonly sessionId: SessionId
+}
+
+/** Sessions one deletion removed, subagent descendants before their parent. */
+export interface WorkspaceDeleteSessionValue {
+  readonly deletedSessionIds: readonly SessionId[]
 }
 
 /** Complete archived Session set after a mutation. */

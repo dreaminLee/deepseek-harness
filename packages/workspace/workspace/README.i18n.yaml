@@ -39,23 +39,23 @@
   en: 447ced401b3b14a8
   zh: 3ce2105605223945
 /deepseek-ai-dsh-workspace/understand-the-implementation/design-philosophy:
-  en: 9e06dc2424613790
-  zh: 806bf45f13ebcc72
+  en: 38a57c190e35ee15
+  zh: 6962ce6a33260b81
 /deepseek-ai-dsh-workspace/understand-the-implementation/api-behavior:
-  en: 6bd2b755d11f4a6a
-  zh: 03d65ce72f3aab0c
+  en: ef1c30e51a7e98c0
+  zh: a60e637c4485db34
 /deepseek-ai-dsh-workspace/understand-the-implementation/source-map:
   en: 6899c50041c3d1ef
   zh: ea70fda89cc50465
 /deepseek-ai-dsh-workspace/understand-the-implementation/durable-shape:
-  en: 056a266f4a15b29d
-  zh: e1589f5750662887
+  en: 83643a97acfbe48f
+  zh: 5621888cc6a0ca2a
 /deepseek-ai-dsh-workspace/understand-the-implementation/lifecycle:
   en: e41db10d48acbf9a
   zh: 457d329fe37ba33c
 /deepseek-ai-dsh-workspace/understand-the-implementation/failure-and-recovery:
-  en: 8b53b9369bea6f67
-  zh: 612fd3439a23e035
+  en: 68bf3e83d2a4a061
+  zh: 55dc26fef5bd79b2
 /deepseek-ai-dsh-workspace/further-exploration:
   en: 642397907af144b3
   zh: 2b35c1a6237db0c0
@@ -75,8 +75,8 @@
   en: 524afbded27fb06b
   zh: 9dcf8539495e9c68
 /deepseek-ai-dsh-workspace/known-limitations-and-deferred-work:
-  en: 1a9c71a3dbfc4506
-  zh: 87b57414053f4d00
+  en: 35bec9fa61d9071d
+  zh: cd8ece027a64670c
 /deepseek-ai-dsh-workspace/known-limitations-and-deferred-work/dev-note:
   en: ac1d08360a93382b
   zh: 6c58749bae9a6e65

@@ -81,7 +81,61 @@ declare module '@deepseek-ai/cordis' {
      * @mode parallel
      */
     'session/flush'(this: Scoped<Session>, session: Session): Promise<void> | void
+    /**
+     * Awaited parallel request to release the runtime state one Session still
+     * holds — its Agent, write handle, and any scope that would keep the log
+     * open — so a caller may then delete the stored Session.
+     *
+     * A provider must refuse rather than stop a Session that is running work
+     * (a turn, a background job, a subagent, an active reminder); the caller
+     * checks activity first. Every provider is awaited, and any rejection
+     * aborts the deletion.
+     * @param request - the Session whose runtime state must be released.
+     * @mode parallel
+     */
+    'session/releasing'(request: SessionReleaseRequest): Promise<void> | void
+    /**
+     * Notice that one stored Session's log has been deleted. Emitted as soon as
+     * the log is gone, before the Workspace accounting cleanup, so consumers
+     * release their remaining references (derived caches, indexes, temp files,
+     * scheduled tasks) and clients drop the row even when only the deletion
+     * intent can finish the accounting. The deletion orchestrator logs and
+     * contains a listener's synchronous throw, and logs a rejected promise from
+     * an asynchronous cleanup; neither fails the committed deletion.
+     * @param request - the deleted Session identity.
+     * @mode emit
+     */
+    'session/deleted'(request: SessionDeletedRequest): void
+    /**
+     * Awaited parallel pre-cleanup for one Session about to be deleted, run
+     * before the log is removed. Providers drop or detach durable references
+     * that must not outlive the Session and cannot be cleaned afterwards — an
+     * IM chat binding, a share. A provider that stores such references must
+     * implement this hook; a provider that never stored the Session resolves
+     * without writing. A rejection aborts the deletion.
+     * @param request - the Session about to be deleted.
+     * @mode parallel
+     */
+    'session/deleting'(request: SessionDeletingRequest): Promise<void> | void
   }
+}
+
+/** The Session whose runtime state a `session/releasing` provider must release. */
+export interface SessionReleaseRequest {
+  /** Stored Session identity. */
+  readonly sessionId: SessionId
+}
+
+/** The Session whose durable references a `session/deleting` provider must drop. */
+export interface SessionDeletingRequest {
+  /** Stored Session identity. */
+  readonly sessionId: SessionId
+}
+
+/** The Session whose log a `session/deleted` notice names. */
+export interface SessionDeletedRequest {
+  /** Deleted Session identity. */
+  readonly sessionId: SessionId
 }
 
 declare module '@deepseek-ai/dsh-typert-protocol' {

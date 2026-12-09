@@ -280,6 +280,35 @@ Host service backing the generated `ctx.remote.directoryPicker` namespace. The s
 
 Source: [`packages/api/workspace-controller/src/directory-picker.ts`](../../packages/api/workspace-controller/src/directory-picker.ts)
 
+<a id="ctxsessiondeletion--sessiondeletion"></a>
+
+### `ctx.sessionDeletion` — `SessionDeletion`
+
+Orchestrates permanent deletion of one Session subtree.
+
+The order is load-bearing: activity is checked for every target before any write, every target is released before any log is removed, and each target's pre-cleanup runs before its own log. A refused or failed step leaves the remaining targets untouched and names what already succeeded.
+
+```ts cordis-catalog
+/**
+ * Delete one stored Session and its subagent-origin descendants.
+ *
+ * Refuses, without writing, while any target still runs work or stays live
+ * after the release request. An already absent Session resolves with an empty
+ * result, so retrying a completed deletion is safe.
+ * @param request - the Session to delete and optional cancellation.
+ * @returns the identities this call removed.
+ * @throws {SessionDeletionActiveError} when a target still runs work.
+ * @throws {SessionDeletionLiveError} when a target cannot be released.
+ * @throws {SessionDeletionInProgressError} on a concurrent deletion of a target.
+ * @throws {SessionDeletionBlockedError} when a cleanup hook refuses.
+ * @throws {SessionDeletionFailedError} when the first target's log cannot be removed.
+ * @throws {SessionDeletionPartialError} when a later target fails after earlier ones were removed.
+ */
+async deleteSession(request: SessionDeletionRequest): Promise<SessionDeletionResult>
+```
+
+Source: [`packages/workspace/workspace/src/deletion.ts`](../../packages/workspace/workspace/src/deletion.ts)
+
 <a id="ctxterminalcontroller--terminalcontroller"></a>
 
 ### `ctx.terminalController` — `TerminalController`
@@ -461,6 +490,20 @@ Host service backing the generated `ctx.remote.workspace` namespace.
  * @returns the complete resulting archive set.
  */
 @Remote('unarchiveSession') unarchiveSession(request: WorkspaceUnarchiveSessionRequest): Promise<WorkspaceArchiveValue>
+
+/**
+ * Permanently delete one Session and its subagent-origin descendants.
+ *
+ * Refused as `workspace/session-active` without a write while any target
+ * still runs work, as `session/live` when a target cannot be released, as
+ * `session/in-use` when a reader or write lease still holds it,
+ * as `session/delete-failed` when its log cannot be removed, and as
+ * `session/delete-partial` naming what was already removed when a later
+ * target fails.
+ * @param request - Session identity to delete.
+ * @returns every Session identity this call removed, descendants first.
+ */
+@Remote('deleteSession') deleteSession(request: WorkspaceDeleteSessionRequest): Promise<WorkspaceDeleteSessionValue>
 
 /**
  * Hide every unarchived Session of one Workspace from grouping surfaces,
@@ -723,6 +766,42 @@ pinSession(sessionId: SessionId): Promise<void>
  * @returns resolution after durability.
  */
 unpinSession(sessionId: SessionId): Promise<void>
+
+/**
+ * Record that a Session's log is about to be deleted.
+ *
+ * Written before the log is removed so a crash between the log delete and the
+ * accounting cleanup is recoverable: startup sees the intent, finds the log
+ * gone, and finishes the cleanup. An id the registry does not account for
+ * writes nothing.
+ * @param sessionId - the Session being deleted.
+ */
+beginSessionDeletion(sessionId: SessionId): Promise<void>
+
+/**
+ * Release this process's in-flight guard for one deletion without touching
+ * the persisted intent. The orchestrator calls it after every attempt,
+ * successful or not: on success the accounting removal already released it,
+ * and on failure the intent must stay recoverable, so a later registry
+ * operation (or startup) can resolve it against the stored log.
+ * @param sessionId - the Session whose deletion attempt settled.
+ */
+releaseSessionDeletion(sessionId: SessionId): void
+
+/**
+ * Remove one session from every durable registry record: its single
+ * accounting slot, the archive set, and the pin set. This is the registry
+ * half of deleting a session, so it runs after the session log is gone and
+ * must stay idempotent.
+ *
+ * The header index entry is dropped in the same call, because that index is
+ * what keeps a removed session visible through `Workspace.sessionIds` even
+ * when its log no longer exists.
+ * @param sessionId - The session to remove.
+ * @returns whether durable registry state changed; an id the registry never
+ *   knew resolves `false` without writing.
+ */
+removeSession(sessionId: SessionId): Promise<boolean>
 
 /**
  * Resolve by canonical directory path without creating or mutating a
