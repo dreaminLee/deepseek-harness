@@ -367,6 +367,12 @@ export type RowToast =
   | { kind: 'sessionIdCopied' }
   | { kind: 'sessionIdCopyFailed' }
   | { kind: 'pinFailed' }
+  /** Sessions were deleted; `count` includes the subagent descendants. */
+  | { kind: 'sessionsDeleted'; count: number }
+  /** Part of a subtree was deleted; `count` is what actually went. */
+  | { kind: 'sessionsDeletedPartial'; count: number }
+  /** Deleting a Session failed for any reason other than running work. */
+  | { kind: 'deleteFailed' }
   | { kind: 'unpinFailed' }
   | { kind: 'archivedNotOpenable' }
   | { kind: 'defaultWorkspaceFailed' }
@@ -456,6 +462,40 @@ export interface SessionArchiveConfirmInjected {
   stopAndArchiveSession: (sessionId: SessionId) => Promise<void>
 }
 
+/** Delete action share: the row only asks for the confirmation the overlay renders. */
+export interface DeleteSessionInjected {
+  /**
+   * Ask for the confirmation that permanently deletes a Session and its
+   * subagent descendants. Nothing is deleted until the dialog is confirmed.
+   */
+  requestDeleteSession: (sessionId: SessionId, displayTitle: string) => void
+}
+
+/** A pending delete dialog: the confirmation, then the Host's refusal when work still runs. */
+export interface SessionDeleteDialogRequest {
+  /** Session requested for deletion. */
+  readonly sessionId: SessionId
+  /** The row's display title, named in the dialog. */
+  readonly displayTitle: string
+  /** What the Host reported running; present only after a `workspace/session-active` refusal. */
+  readonly activity: readonly SessionActivity[] | null
+}
+
+/** Delete dialog share: the pending request, its settlement, and the deletion hop. */
+export interface SessionDeleteDialogInjected {
+  hooks: {
+    /** The request on display, until the dialog consumes or cancels it. */
+    deleteRequest: HostObservable<SessionDeleteDialogRequest | null>
+  }
+  /** Consume or cancel the pending request. */
+  settleSessionDelete: () => void
+  /**
+   * Delete the Session after the user confirmed; resolves `true` once the rows
+   * are gone. Running work converts the dialog to its refusal state instead.
+   */
+  confirmSessionDelete: (sessionId: SessionId) => Promise<boolean>
+}
+
 /** Fork action share. */
 export interface ForkSessionInjected {
   /** Fork a Session at its last completed turn; the child arrives through the Host list. */
@@ -527,6 +567,13 @@ export type SessionArchiveConfirmProps =
   & PropsLocale<'workspace'>
   & Omit<SessionArchiveConfirmInjected, 'hooks'>
   & PropsHooks<SessionArchiveConfirmInjected['hooks']>
+
+/** Props of the delete overlay: shell owner share + the request hook + injected actions + locale. */
+export type SessionDeleteDialogProps =
+  PropsRuntime<'shell.overlay'>
+  & PropsLocale<'workspace'>
+  & Omit<SessionDeleteDialogInjected, 'hooks'>
+  & PropsHooks<SessionDeleteDialogInjected['hooks']>
 
 /** Props of the existing overlay's keyed notice dispatcher. */
 export type RowToastProps =

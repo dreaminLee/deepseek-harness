@@ -225,6 +225,18 @@ class FakeWorkspaces implements IWorkspaces {
     return this.onUnarchive(sessionId)
   }
 
+  deleteSession(sessionId: SessionId): Promise<readonly SessionId[]> {
+    this.list.update(state => ({
+      ...state,
+      items: state.items.map(item => item.sessionIds.includes(sessionId)
+        ? { ...item, sessionIds: item.sessionIds.filter(id => id !== sessionId) }
+        : item),
+      archivedSessionIds: state.archivedSessionIds.filter(id => id !== sessionId),
+      pinnedSessionIds: state.pinnedSessionIds.filter(id => id !== sessionId),
+    }))
+    return Promise.resolve([sessionId])
+  }
+
   pinSession(sessionId: SessionId): Promise<void> {
     this.pinCalls.push(sessionId)
     return this.onPin(sessionId)

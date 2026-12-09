@@ -7,10 +7,11 @@ import type { MenuAction, MenuContribution, ContextMenuTargetMap } from '@deepse
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type {} from '@deepseek-ai/dsh-client-ui-session-status/client'
 import type {
-  ArchiveSessionInjected, ForkSessionInjected, PinSessionInjected, RenameSessionInjected, SessionIdInjected,
+  ArchiveSessionInjected, DeleteSessionInjected, ForkSessionInjected, PinSessionInjected, RenameSessionInjected,
+  SessionIdInjected,
 } from '../contract/slots.ts'
 
-type Actions = Omit<PinSessionInjected & ArchiveSessionInjected, 'hooks'>
+type Actions = Omit<PinSessionInjected & ArchiveSessionInjected & DeleteSessionInjected, 'hooks'>
   & ForkSessionInjected & RenameSessionInjected & SessionIdInjected
   & { readonly markSession: (sessionId: SessionId, unread: boolean) => void }
 
@@ -88,4 +89,11 @@ export function registerSessionMenus(ctx: Context, actions: Actions): void {
       run: () => { (restoring ? actions.unarchiveSession : actions.archiveSession)(target.sessionId) },
     }]
   })
+  // Deletion is permanent and irreversible, so it is the last, destructive entry
+  // and opens a confirmation instead of running immediately.
+  register('delete', 700, ['workspace/deleteSession'], target => allowed(target, 'workspace/deleteSession') ? [{
+    id: 'delete', label: t('menu.deleteSession'), icon: { key: 'workspace.delete' },
+    danger: true, separatorBefore: true, afterContent: true,
+    run: () => { actions.requestDeleteSession(target.sessionId, target.displayTitle) },
+  }] : [])
 }

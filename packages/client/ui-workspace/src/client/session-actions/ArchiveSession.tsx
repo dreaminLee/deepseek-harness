@@ -14,7 +14,7 @@ import type {
   SessionRowActionProps,
 } from '../contract/slots.ts'
 import css from '../rows/Rows.module.css'
-import browserCss from '../rows/WorkspaceBrowser.module.css'
+import dialogCss from './dialog.module.css'
 
 /**
  * Hover button (order 100): archive, or restore an archived row. Absent while the Session's access
@@ -102,7 +102,7 @@ function ArchiveConfirmForm({ request, stopAndArchiveSession, onSettle, t }: {
           <Button variant="outline" disabled={archiving} onClick={close}>{t('cancel')}</Button>
           <Button
             variant="outline"
-            className={browserCss.deleteAction}
+            className={dialogCss.deleteAction}
             disabled={archiving}
             onClick={confirm}
           >
@@ -111,13 +111,13 @@ function ArchiveConfirmForm({ request, stopAndArchiveSession, onSettle, t }: {
         </>
       )}
     >
-      <ul className={browserCss.archiveActivity} aria-label={t('archive.confirm.activity')}>
+      <ul className={dialogCss.archiveActivity} aria-label={t('archive.confirm.activity')}>
         {request.activity.map((entry, index) => (
           <li key={`${entry.kind}-${String(index)}`}>{activityLine(entry, t)}</li>
         ))}
       </ul>
-      {archiving && <div className={browserCss.deleteStatus} role="status">{t('archive.confirm.pending')}</div>}
-      {error !== null && <div className={browserCss.renameError} role="alert">{error}</div>}
+      {archiving && <div className={dialogCss.deleteStatus} role="status">{t('archive.confirm.pending')}</div>}
+      {error !== null && <div className={dialogCss.renameError} role="alert">{error}</div>}
     </Modal>
   )
 }
@@ -127,7 +127,7 @@ function ArchiveConfirmForm({ request, stopAndArchiveSession, onSettle, t }: {
  * carries no label). A family this dictionary does not know — a provider
  * merged into the kind map — falls through to the generic line.
  */
-function activityLine(entry: SessionActivity, t: SessionArchiveConfirmProps['t']): string {
+export function activityLine(entry: SessionActivity, t: SessionArchiveConfirmProps['t']): string {
   const items = entry.items ?? []
   const n = items.length
   const names = items.map(item => item.label ?? item.id).join(t('archive.confirm.listSeparator'))

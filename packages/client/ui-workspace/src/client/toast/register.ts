@@ -127,6 +127,30 @@ export function registerToasts(
       }),
     }, ToastEntry<PropsRuntime<'workspace.toast', 'workspaceSessionsActive'>>)
     yield ctx.slots.register({
+      name: 'workspace.toast', key: 'sessionsDeleted', locale: 'workspace',
+      inject: (): ToastDisplayInjected<'sessionsDeleted'> => ({
+        display: (notice, t) => ({
+          text: t(notice.count === 1 ? 'toast.sessionsDeleted.one' : 'toast.sessionsDeleted.other', { n: notice.count }),
+          tone: 'success', holdMs: 6000,
+        }),
+      }),
+    }, ToastEntry<PropsRuntime<'workspace.toast', 'sessionsDeleted'>>)
+    yield ctx.slots.register({
+      name: 'workspace.toast', key: 'sessionsDeletedPartial', locale: 'workspace',
+      inject: (): ToastDisplayInjected<'sessionsDeletedPartial'> => ({
+        display: (notice, t) => ({
+          text: t(notice.count === 1 ? 'toast.sessionsDeletedPartial.one' : 'toast.sessionsDeletedPartial.other', { n: notice.count }),
+          tone: 'warning', holdMs: 6000,
+        }),
+      }),
+    }, ToastEntry<PropsRuntime<'workspace.toast', 'sessionsDeletedPartial'>>)
+    yield ctx.slots.register({
+      name: 'workspace.toast', key: 'deleteFailed', locale: 'workspace',
+      inject: (): ToastDisplayInjected<'deleteFailed'> => ({
+        display: (_notice, t) => ({ text: t('toast.deleteFailed'), tone: 'warning' }),
+      }),
+    }, ToastEntry<PropsRuntime<'workspace.toast', 'deleteFailed'>>)
+    yield ctx.slots.register({
       name: 'workspace.toast', key: 'workspaceSessionsArchiveFailed', locale: 'workspace',
       inject: (): ToastDisplayInjected<'workspaceSessionsArchiveFailed'> => ({
         display: (_notice, t) => ({ text: t('toast.workspaceSessionsArchiveFailed'), tone: 'warning' }),

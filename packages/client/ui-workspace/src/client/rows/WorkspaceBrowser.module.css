@@ -591,13 +591,9 @@
   color: var(--dsw-alias-label-dimmed);
 }
 
-.renameError {
-  margin-top: 8px;
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--dsw-alias-state-error-primary);
-}
-
+/* Workspace dialog chrome. The session-action dialogs keep their own copy in
+   session-actions/dialog.module.css; a rows dialog cannot import that module
+   without crossing domains. */
 .deleteAction:not(:disabled) {
   color: var(--dsw-alias-state-error-primary);
 }
@@ -608,17 +604,11 @@
   color: var(--dsw-alias-label-secondary);
 }
 
-/* The stop-and-archive dialog's list of work that will be stopped. */
-.archiveActivity {
-  margin: 0 0 8px;
-  padding-left: 18px;
-  font-size: 13px;
-  line-height: 20px;
-  color: var(--dsw-alias-label-primary);
-}
-
-.archiveActivity li {
-  overflow-wrap: anywhere;
+.renameError {
+  margin-top: 8px;
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-state-error-primary);
 }
 
 @media (pointer: coarse) {

@@ -11,17 +11,20 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { SlotRegistry } from '@deepseek-ai/dsh-client-ui-renderer/client'
 import type { HostObservable, PropsRenderSlots, StoredEntry } from '@deepseek-ai/dsh-client-ui-slots/client'
 import type { ShortcutCommand } from '@deepseek-ai/dsh-client-shortcuts/client'
+import { SessionDeleteError } from '@deepseek-ai/dsh-api-workspace-controller/client'
 import { RemoteError, StaticRemoteAccess, syncedConfig, TestRemote } from '@deepseek-ai/dsh-client-test-runtime'
 import { LocaleRuntime } from '@deepseek-ai/dsh-client-locale/client'
 import { apply, inject } from '@deepseek-ai/dsh-client-ui-workspace/client'
 import type { WorkspaceBrowserInjected, WorkspacePickerInjected } from '@deepseek-ai/dsh-client-ui-workspace/client'
 import {
   type ArchiveSessionInjected, menuOpenStateFactory, type PinSessionInjected,
-  type RowToastInjected, type SessionArchiveConfirmInjected, type SessionRenameDialogInjected,
+  type RowToastInjected, type SessionArchiveConfirmInjected, type SessionDeleteDialogInjected,
+  type SessionRenameDialogInjected,
   type WorkspaceViewStoreHandle,
 } from '../src/client/contract/slots.ts'
 import { WorkspaceBrowser } from '../src/client/rows/WorkspaceBrowser.tsx'
 import { ArchiveSessionRowButton, SessionArchiveConfirmDialog } from '../src/client/session-actions/ArchiveSession.tsx'
+import { SessionDeleteDialog } from '../src/client/session-actions/DeleteSession.tsx'
 import { PinSessionRowButton } from '../src/client/session-actions/PinSession.tsx'
 import { SessionRenameDialog } from '../src/client/session-actions/RenameSession.tsx'
 import { RowActionToast } from '../src/client/session-actions/RowActionToast.tsx'
@@ -140,6 +143,7 @@ async function bench(access: 'fake' | 'static' = 'fake') {
     insertBefore: vi.fn(async () => undefined),
     archiveSession: vi.fn(async () => undefined),
     unarchiveSession: vi.fn(async () => undefined),
+    deleteSession: vi.fn(async (): Promise<readonly SessionId[]> => []),
     archiveAllSessions: vi.fn(async (): Promise<readonly SessionId[]> => []),
     pinSession,
     unpinSession,
@@ -309,7 +313,7 @@ describe('ui-workspace apply', () => {
     // The row actions follow the browser's own declaration, whenever it lands.
     expect(after.slots.entries(MENU_ITEM)).toHaveLength(0)
     expect(after.slots.entries(ROW_ACTION)).toHaveLength(2)
-    expect(after.slots.entries('shell.overlay')).toHaveLength(3)
+    expect(after.slots.entries('shell.overlay')).toHaveLength(4)
   })
 
   it('declares the two Session row lists and registers the shipped actions and overlay surfaces into them', async () => {
@@ -335,6 +339,7 @@ describe('ui-workspace apply', () => {
     expect(rows('shell.overlay')).toEqual([
       ['workspace.session-rename', undefined, SessionRenameDialog, 'workspace'],
       ['workspace.session-archive', undefined, SessionArchiveConfirmDialog, 'workspace'],
+      ['workspace.session-delete', undefined, SessionDeleteDialog, 'workspace'],
       ['workspace.row-toast', undefined, RowActionToast, undefined],
     ])
     // Only archive notice entries share the browser's viewing store.
@@ -347,7 +352,8 @@ describe('ui-workspace apply', () => {
       'readingFailed',
       'sessionIdCopied', 'sessionIdCopyFailed', 'pinFailed', 'unpinFailed', 'archivedNotOpenable',
       'defaultWorkspaceFailed', 'shortcutForkFailed', 'createFailed', 'forkRequiresOpen', 'archived', 'stoppedAndArchived',
-      'workspaceSessionsArchived', 'workspaceSessionsActive', 'workspaceSessionsArchiveFailed',
+      'workspaceSessionsArchived', 'workspaceSessionsActive',
+      'sessionsDeleted', 'sessionsDeletedPartial', 'deleteFailed', 'workspaceSessionsArchiveFailed',
     ])
     for (const registration of b.slots.entries('workspace.toast')) {
       expect(registration.locale).toBe('workspace')
@@ -590,6 +596,76 @@ describe('ui-workspace apply', () => {
     }
     // A rejected archive raises no notice.
     expect(toast.hooks.toast.getSnapshot()).toEqual({ kind: 'archived', sessionId: 'one', seq: 1 })
+  })
+
+  it('deletes through the navigation service and clears the main view for a removed Session', async () => {
+    const b = await bench()
+    await b.ctx.plugin({ inject: [...inject], apply }, syncedConfig({ recentViewLimit: 10 })).await()
+    const deleteSession = vi.spyOn(b.ctx.workspaces, 'deleteSession')
+    const selectPanel = vi.spyOn(b.ctx.layout, 'selectPanel')
+
+    deleteSession.mockResolvedValueOnce([sid('main')])
+    b.ctx.uiWorkspace.openSession(sid('main'))
+    await expect(b.ctx.uiWorkspace.deleteSession(sid('main'))).resolves.toEqual(['main'])
+    expect(selectPanel).toHaveBeenLastCalledWith(null)
+
+    // A partial removal that included the main Session clears it too, then rethrows.
+    const partial = new SessionDeleteError(new RemoteError(
+      'session/delete-partial', 'only part of the subtree was deleted',
+      { sessionId: sid('main'), deletedSessionIds: [sid('main')] },
+    ))
+    deleteSession.mockRejectedValueOnce(partial)
+    b.ctx.uiWorkspace.openSession(sid('main'))
+    await expect(b.ctx.uiWorkspace.deleteSession(sid('main'))).rejects.toBe(partial)
+    expect(selectPanel).toHaveBeenLastCalledWith(null)
+
+    // Any other failure leaves the selection alone.
+    const calls = selectPanel.mock.calls.length
+    const live = new SessionDeleteError(new RemoteError('session/live', 'still live', { sessionId: sid('main') }))
+    deleteSession.mockRejectedValueOnce(live)
+    await expect(b.ctx.uiWorkspace.deleteSession(sid('main'))).rejects.toBe(live)
+    expect(selectPanel.mock.calls.length).toBe(calls)
+
+    // A partial code without a usable list is not a removal signal.
+    const malformed = new SessionDeleteError(new RemoteError(
+      'session/delete-partial', 'partial without details',
+      { sessionId: sid('main') } as never,
+    ))
+    deleteSession.mockRejectedValueOnce(malformed)
+    await expect(b.ctx.uiWorkspace.deleteSession(sid('main'))).rejects.toBe(malformed)
+    expect(selectPanel.mock.calls.length).toBe(calls)
+
+    const carrier = new Error('carrier fault')
+    deleteSession.mockRejectedValueOnce(carrier)
+    await expect(b.ctx.uiWorkspace.deleteSession(sid('main'))).rejects.toBe(carrier)
+  })
+
+  it('settles a partial deletion with a count notice and keeps retryable failures in the dialog', async () => {
+    const b = await bench()
+    b.setSessions(sessionState([{ ...summary('root', 3), displayTitle: 'Root session' }]))
+    declare(b.slots, 'sidebar.workspaces', 'shell.overlay')
+    await b.ctx.plugin({ inject: [...inject], apply }, syncedConfig({ recentViewLimit: 10 })).await()
+    const confirm = faceOf(entry(b.slots, 'shell.overlay', 'workspace.session-delete')) as SessionDeleteDialogInjected
+    const toast = faceOf(entry(b.slots, 'shell.overlay', 'workspace.row-toast')) as RowToastInjected
+    const partial = new SessionDeleteError(new RemoteError(
+      'session/delete-partial', 'only part of the subtree was deleted',
+      { sessionId: sid('root'), deletedSessionIds: [sid('child')] },
+    ))
+    const deleteSession = vi.spyOn(b.ctx.uiWorkspace, 'deleteSession').mockRejectedValueOnce(partial)
+
+    await expect(confirm.confirmSessionDelete(sid('root'))).resolves.toBe(true)
+    expect(deleteSession).toHaveBeenCalledWith('root')
+    // The subtree is partly gone: the confirmation closes and the notice says so.
+    expect(confirm.hooks.deleteRequest.getSnapshot()).toBeNull()
+    await vi.waitFor(() => {
+      expect(toast.hooks.toast.getSnapshot()).toEqual({ kind: 'sessionsDeletedPartial', count: 1, seq: 1 })
+    })
+
+    // A held reader is retryable: the callback rethrows so the open dialog keeps
+    // its confirmation instead of settling on a failure toast.
+    const busy = new SessionDeleteError(new RemoteError('session/in-use', 'a reader holds it', { sessionId: sid('root') }))
+    deleteSession.mockRejectedValueOnce(busy)
+    await expect(confirm.confirmSessionDelete(sid('root'))).rejects.toBe(busy)
   })
 
   it('turns the Host\'s running-work refusal into the stop-and-archive confirmation, which archives with stopActivity', async () => {
@@ -969,7 +1045,7 @@ describe('ui-workspace apply', () => {
     await fiber.await()
     expect(b.slots.entries(MENU_ITEM)).toHaveLength(0)
     expect(b.slots.entries(ROW_ACTION)).toHaveLength(2)
-    expect(b.slots.entries('shell.overlay')).toHaveLength(3)
+    expect(b.slots.entries('shell.overlay')).toHaveLength(4)
     await fiber.dispose()
     expect(b.slots.entries('sidebar.workspaces')).toHaveLength(0)
     expect(b.slots.entries('conversation.hero.workspace')).toHaveLength(0)
