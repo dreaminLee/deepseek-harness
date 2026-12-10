@@ -49,6 +49,16 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   const auth = await BrowserAuth.create(ctx[Context.root], ctx.credentials, resolved.cookieMaxAgeDays)
   const apiPeers = new Map<PeerScope['id'], PeerScope>()
   const peers = new TokenLoginPeers(ctx, resolved.logoutCloseTimeoutMs)
+  // Deployment override: trust the gateway session gate. The gateway strips
+  // client-supplied Remote-User, then sets it only after a successful login;
+  // the listener stays on loopback, so only the proxy (and local processes)
+  // can supply it.
+  const gatewayPeer = process.env.DSH_TRUST_GATEWAY_AUTH === '1'
+    ? ctx.connection.createPeer({ principal: { kind: 'owner' } })
+    : undefined
+  if (gatewayPeer !== undefined) {
+    ctx.effect(() => () => gatewayPeer.dispose(), 'authentication-token: gateway Peer')
+  }
   const directory = (): string => {
     const web = ctx.get('webServer')
     return resolved.logoutRealm ?? (web?.port === undefined ? 'local' : web.protocol + String(web.port))
@@ -76,6 +86,12 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   })
   ctx.connection.authentication.register({
     authenticate(request) {
+      if (gatewayPeer !== undefined) {
+        const remoteUser = request.headers instanceof Headers
+          ? request.headers.get('remote-user')
+          : request.headers['remote-user']
+        if (typeof remoteUser === 'string' && remoteUser.length > 0) return gatewayPeer
+      }
       const secure = ctx.get('webServer')?.protocol === 'https:'
       const browser = auth.authenticateBrowser(request, secure)
       if (browser !== undefined) {
