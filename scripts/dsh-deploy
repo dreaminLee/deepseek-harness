@@ -1,174 +1,579 @@
-#!/bin/bash
-# 从 scripts/dsh-deploy-branches.txt 重新合成 deploy，再构建并重启 dsh。
-#
-# 每次都从清单的 base 重新合并全部分支；合并结果和现有 deploy 相同则不动，
-# 不同则先把旧 deploy 重命名为 deploy-backup-<时间戳>，再让 deploy 指向新合成。
-set -euo pipefail
+#!/usr/bin/env python3
+"""dsh 源码部署。
 
-HERE="$(cd "$(dirname "$0")" && pwd)"
-REPO="${DSH_REPO:-$HOME/Codes/deepseek-harness}"
-LIST="${DSH_DEPLOY_LIST:-$HERE/dsh-deploy-branches.txt}"
-DEPLOY="${DSH_DEPLOY_BRANCH:-deploy}"
-LABEL="${DSH_LAUNCHD_LABEL:-dev.dsh.web}"
-PORT="${DSH_PORT:-3080}"
-LOG="$HOME/Library/Logs/deepseek-harness-web.log"
+从 `scripts/dsh-deploy-branches.txt` 合成 `deploy` 分支，构建并重启 dsh。
+合成、备份与回滚逻辑来自原 `scripts/dsh-deploy`（shell 版）。
 
-merge_only=0
-force=0
+服务生命周期按平台处理：
 
-usage() {
-  cat <<'EOF'
-用法: dsh-deploy [--merge-only] [--force]
+- macOS（launchd，默认 `dev.dsh.web`）：沿用原行为，构建期间不停服务，
+  成功后 `launchctl kickstart -k` 重启；日志默认
+  `~/Library/Logs/deepseek-harness-web.log`。
+- Linux（systemd 用户服务，默认 `dsh-web`）：构建前停止服务；构建失败
+  恢复部署前分支并保持停机；成功后启动。
 
-  --merge-only  只更新 deploy 分支，不构建、不重启
-  --force       合并结果没变化时也重新构建并重启（不改写 deploy）
+`--merge-only` 只合成分支，不构建、不改变服务状态；服务运行中会拒绝执行，
+因为 `git switch` 会切换工作树内容。脚本不执行 `git fetch`。
+"""
 
-环境变量: DSH_REPO DSH_DEPLOY_LIST DSH_DEPLOY_BRANCH DSH_LAUNCHD_LABEL DSH_PORT
-EOF
-}
+from __future__ import annotations
 
-while (($# > 0)); do
-  case "$1" in
-    --merge-only) merge_only=1 ;;
-    --force) force=1 ;;
-    -h|--help) usage; exit 0 ;;
-    *) echo "dsh-deploy: 未知参数 $1" >&2; usage >&2; exit 2 ;;
-  esac
-  shift
-done
+import argparse
+import os
+import platform
+import random
+import shutil
+import socket
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
 
-die() { echo "dsh-deploy: $*" >&2; exit 1; }
-gitq() { git -C "$REPO" "$@"; }
+SCRIPT_DIR = Path(__file__).resolve().parent
 
-[ -d "$REPO/.git" ] || die "不是 git 仓库：$REPO"
-[ -r "$LIST" ] || die "缺少清单：$LIST"
 
-base=""
-branches=()
-while IFS= read -r raw || [ -n "$raw" ]; do
-  line="${raw%%#*}"
-  line="${line#"${line%%[![:space:]]*}"}"
-  line="${line%"${line##*[![:space:]]}"}"
-  [ -n "$line" ] || continue
-  case "$line" in
-    base\ *) base="${line#base }"; base="${base//[[:space:]]/}" ;;
-    *) branches+=("$line") ;;
-  esac
-done < "$LIST"
+def _default_repo() -> Path:
+    """脚本所在仓库的根目录；兼容普通 clone 与 git worktree。"""
+    result = subprocess.run(
+        ["git", "-C", str(SCRIPT_DIR), "rev-parse", "--show-toplevel"],
+        text=True,
+        capture_output=True,
+    )
+    if result.returncode == 0 and result.stdout.strip():
+        return Path(result.stdout.strip())
+    return SCRIPT_DIR.parent
 
-[ -n "$base" ] || die "清单缺少 base 行"
-[ "${#branches[@]}" -gt 0 ] || die "清单没有待合并分支"
-gitq rev-parse --verify --quiet "$base^{commit}" >/dev/null || die "base 不存在：$base"
-for b in "${branches[@]}"; do
-  gitq rev-parse --verify --quiet "$b^{commit}" >/dev/null || die "分支不存在：$b"
-done
 
-# 任何未提交变更（含未跟踪、非忽略文件）都直接拒绝
-dirty="$(gitq status --porcelain)"
-[ -z "$dirty" ] || {
-  echo "dsh-deploy: 工作树有未提交改动，先提交或清理：" >&2
-  printf '%s\n' "$dirty" >&2
-  exit 1
-}
-for state in MERGE_HEAD CHERRY_PICK_HEAD REBASE_HEAD; do
-  state_path="$(gitq rev-parse --git-path "$state")"
-  case "$state_path" in /*) ;; *) state_path="$REPO/$state_path" ;; esac
-  [ -e "$state_path" ] && die "仓库处于未完成的 $state 状态"
-done
+REPO = Path(os.environ.get("DSH_REPO", str(_default_repo())))
+LIST = Path(os.environ.get("DSH_DEPLOY_LIST", str(SCRIPT_DIR / "dsh-deploy-branches.txt")))
+DEPLOY = os.environ.get("DSH_DEPLOY_BRANCH", "deploy")
+PORT = int(os.environ.get("DSH_PORT", "3080"))
+PNPM_VERSION = "11.28.5"
+PLATFORM = platform.system()
+MANAGER = (
+    os.environ.get("DSH_SERVICE_MANAGER")
+    or ("launchd" if PLATFORM == "Darwin" else "systemd")
+).lower()
 
-deploy_exists=0
-base_ancestor=0
-if gitq rev-parse --verify --quiet "refs/heads/$DEPLOY" >/dev/null; then
-  deploy_exists=1
-  if gitq merge-base --is-ancestor "$base" "$DEPLOY"; then
-    base_ancestor=1
-  fi
-fi
+if MANAGER == "launchd":
+    SERVICE = (
+        os.environ.get("DSH_SERVICE")
+        or os.environ.get("DSH_LAUNCHD_LABEL")
+        or "dev.dsh.web"
+    )
+    LOG_FILE = Path(
+        os.environ.get(
+            "DSH_LOG", str(Path.home() / "Library/Logs/deepseek-harness-web.log")
+        )
+    )
+else:
+    SERVICE = os.environ.get("DSH_SERVICE") or "dsh-web"
+    LOG_FILE = None
 
-tmp="deploy-next-$(date +%Y%m%d-%H%M%S)"
-trap 'gitq branch -D "$tmp" >/dev/null 2>&1 || true' EXIT
-echo "从 $base 合成到临时分支 $tmp"
-gitq switch -q -c "$tmp" "$base"
-for b in "${branches[@]}"; do
-  echo "合并：$b"
-  if ! gitq merge --no-ff -m "deploy: include $b" "$b"; then
-    gitq merge --abort >/dev/null 2>&1 || true
-    gitq switch -q --detach "$base"
-    die "合并 $b 失败；来源分支可能需要先 rebase 到 $base"
-  fi
-done
 
-same=0
-if [ "$deploy_exists" -eq 1 ] && gitq diff --quiet "$DEPLOY" "$tmp"; then
-  same=1
-fi
+class DeployError(Exception):
+    """部署前置检查或执行失败。"""
 
-build() {
-  echo "构建 dsh ..."
-  ( cd "$REPO" && pnpm install && pnpm run build )
-}
 
-restart() {
-  local before pid code i
-  before="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | head -1 || true)"
-  echo "重启 $LABEL ..."
-  launchctl kickstart -k "gui/$(id -u)/$LABEL"
-  pid=""; code=""
-  for ((i = 0; i < 40; i++)); do
-    sleep 1
-    pid="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | head -1 || true)"
-    [ -n "$pid" ] && [ "$pid" != "$before" ] || continue
-    code="$(curl -s -o /dev/null -w '%{http_code}' -H 'Remote-User: deploy-probe' "http://127.0.0.1:$PORT/" || true)"
-    [ "$code" = "200" ] && break
-  done
-  if [ "$code" != "200" ]; then
-    echo "dsh-deploy: 启动检查失败（HTTP ${code:-000}），日志尾部：" >&2
-    tail -n 30 "$LOG" >&2 || true
-    return 1
-  fi
-  echo "dsh 已重启：pid $pid，HTTP 200"
-}
+def configure_user_bus() -> None:
+    """让非登录 shell / 定时器也能访问用户级 systemd（macOS 上无副作用）。"""
+    runtime = os.environ.setdefault("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}")
+    os.environ.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={runtime}/bus")
 
-if [ "$same" -eq 1 ] && [ "$base_ancestor" -eq 1 ]; then
-  # 合成结果与现有 deploy 一致：不改分支
-  gitq switch -q "$DEPLOY"
-  gitq branch -D "$tmp" >/dev/null
-  tmp=""
-  if [ "$force" -eq 0 ] || [ "$merge_only" -eq 1 ]; then
-    echo "deploy 已是清单的最新合成（$(gitq rev-parse --short "$DEPLOY")），无需部署；用 --force 可强制重建重启。"
-    exit 0
-  fi
-  if ! build; then
-    die "构建失败"
-  fi
-  restart
-  exit 0
-fi
 
-if [ "$merge_only" -eq 0 ]; then
-  if ! build; then
-    gitq switch -q --detach "$base"
-    die "构建失败，deploy 未变动"
-  fi
-fi
+def run(
+    command: list[str],
+    *,
+    cwd: Path | None = None,
+    check: bool = True,
+    capture: bool = False,
+) -> int | str:
+    """执行命令；capture=True 返回 stdout，否则返回退出码。"""
+    try:
+        result = subprocess.run(command, cwd=cwd, text=True, capture_output=capture)
+    except FileNotFoundError as exc:
+        raise DeployError(f"找不到命令：{command[0]}") from exc
+    if check and result.returncode != 0:
+        detail = ""
+        if capture:
+            detail = (result.stderr or result.stdout or "").strip()
+        suffix = f"：{detail}" if detail else ""
+        raise DeployError(f"命令失败（{result.returncode}）：{' '.join(command)}{suffix}")
+    return result.stdout.strip() if capture else result.returncode
 
-backup=""
-if [ "$deploy_exists" -eq 1 ]; then
-  backup="deploy-backup-$(date +%Y%m%d-%H%M%S)"
-  gitq rev-parse --verify --quiet "refs/heads/$backup" >/dev/null && backup="$backup-$RANDOM"
-  gitq branch -m "$DEPLOY" "$backup"
-  echo "旧 deploy 已备份为 $backup"
-fi
 
-gitq branch -m "$tmp" "$DEPLOY"
-tmp=""
-echo "deploy -> $(gitq rev-parse --short "$DEPLOY")"
+def git(*args: str, check: bool = True, capture: bool = True) -> int | str:
+    return run(["git", "-C", str(REPO), *args], check=check, capture=capture)
 
-if [ "$merge_only" -eq 0 ]; then
-  restart
-fi
 
-if [ -n "$backup" ]; then
-  echo "上一版 deploy：$backup"
-fi
-gitq log --graph --oneline -n "$(( ${#branches[@]} + 2 ))" "$DEPLOY"
+def git_query(*args: str) -> tuple[int, str]:
+    """不抛异常地执行 git，供可选检查使用。"""
+    result = subprocess.run(
+        ["git", "-C", str(REPO), *args], text=True, capture_output=True
+    )
+    return result.returncode, result.stdout.strip()
+
+
+def git_ok(*args: str) -> bool:
+    return git_query(*args)[0] == 0
+
+
+def port_open() -> bool:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(0.3)
+        return sock.connect_ex(("127.0.0.1", PORT)) == 0
+
+
+def service_active() -> bool:
+    if MANAGER == "launchd":
+        return port_open()
+    return (
+        subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", SERVICE]
+        ).returncode
+        == 0
+    )
+
+
+def stop_service() -> bool:
+    """仅 systemd 支持构建前停止；macOS 沿用原行为不停服务。"""
+    if MANAGER != "systemd":
+        return False
+    if service_active():
+        print(f"停止 {SERVICE} ...", flush=True)
+        run(["systemctl", "--user", "stop", SERVICE])
+        return True
+    return False
+
+
+def start_service() -> None:
+    if MANAGER == "launchd":
+        print(f"重启 launchd 服务 {SERVICE} ...", flush=True)
+        run(["launchctl", "kickstart", "-k", f"gui/{os.getuid()}/{SERVICE}"])
+    else:
+        print(f"启动 {SERVICE} ...", flush=True)
+        run(["systemctl", "--user", "start", SERVICE])
+
+
+def show_logs() -> None:
+    if MANAGER == "launchd":
+        assert LOG_FILE is not None
+        try:
+            lines = LOG_FILE.read_text(errors="replace").splitlines()[-40:]
+            print("\n".join(lines), file=sys.stderr)
+        except OSError as exc:
+            print(f"无法读取日志 {LOG_FILE}：{exc}", file=sys.stderr)
+        return
+    subprocess.run(
+        ["journalctl", "--user", "-u", SERVICE, "-n", "40", "--no-pager"],
+        check=False,
+    )
+
+
+def node_supported(version: str) -> bool:
+    """仓库要求 node ^24.22.3 || >=26.13.1。"""
+    try:
+        major, minor, patch = (int(part) for part in version.lstrip("v").split(".")[:3])
+    except ValueError:
+        return False
+    if major == 24:
+        return (minor, patch) >= (22, 3)
+    if major == 26:
+        return (minor, patch) >= (13, 1)
+    return major > 26
+
+
+def check_toolchain() -> None:
+    node = shutil.which("node")
+    if node is None:
+        raise DeployError("找不到 node")
+    version = str(run([node, "-v"], capture=True))
+    if not node_supported(version):
+        raise DeployError(
+            f"Node 版本不满足要求（当前 {version}，需要 ^24.22.3 || >=26.13.1）"
+        )
+    pnpm = shutil.which("pnpm")
+    if pnpm is None:
+        raise DeployError(f"缺少 pnpm {PNPM_VERSION}：npm install -g pnpm@{PNPM_VERSION}")
+    actual = str(run([pnpm, "--version"], capture=True))
+    if actual != PNPM_VERSION:
+        raise DeployError(
+            f"需要 pnpm {PNPM_VERSION}（当前 {actual}）：npm install -g pnpm@{PNPM_VERSION}"
+        )
+    print(f"node {version}，pnpm {actual}")
+
+
+def read_list(path: Path) -> tuple[str, list[str]]:
+    base = ""
+    branches: list[str] = []
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if line.startswith("base "):
+            base = line[5:].replace(" ", "")
+        else:
+            branches.append(line)
+    if not base:
+        raise DeployError("清单缺少 base 行")
+    if not branches:
+        raise DeployError("清单没有待合并分支")
+    return base, branches
+
+
+def check_refs(base: str, branches: list[str]) -> None:
+    if not git_ok("rev-parse", "--verify", "--quiet", f"{base}^{{commit}}"):
+        raise DeployError(
+            f"缺少 base tag：{base}\n"
+            "在部署机先取上游 tag（脚本不会自动 fetch）：\n"
+            f"  git -C {REPO} remote add upstream "
+            "https://github.com/deepseek-ai/deepseek-harness.git\n"
+            f"  git -C {REPO} fetch upstream --tags"
+        )
+    for branch in branches:
+        if not git_ok("rev-parse", "--verify", "--quiet", f"{branch}^{{commit}}"):
+            raise DeployError(
+                f"缺少本地分支：{branch}\n"
+                "在部署机先建跟踪分支（脚本不会自动 fetch）：\n"
+                f"  git -C {REPO} branch --track {branch} origin/{branch}"
+            )
+
+
+def print_plan(base: str, branches: list[str]) -> None:
+    print(f"仓库：{REPO}")
+    print(f"清单：{LIST}")
+    print(f"平台：{PLATFORM}；服务管理：{MANAGER}（{SERVICE}）")
+    print(f"base：{base}（{git('rev-parse', '--short', f'{base}^{{commit}}')}）")
+    for branch in branches:
+        print(f"合并：{branch}（{git('rev-parse', '--short', f'{branch}^{{commit}}')}）")
+
+
+def check_worktree() -> None:
+    dirty = str(git("status", "--porcelain"))
+    if dirty:
+        raise DeployError(f"工作树有未提交改动，先提交或清理：\n{dirty}")
+    for state in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REBASE_HEAD"):
+        code, path_text = git_query("rev-parse", "--git-path", state)
+        if code != 0:
+            continue
+        path = Path(path_text)
+        if not path.is_absolute():
+            path = REPO / path
+        if path.exists():
+            raise DeployError(f"仓库处于未完成的 {state} 状态")
+
+
+def snapshot_head() -> tuple[str, str]:
+    code, branch = git_query("symbolic-ref", "--short", "-q", "HEAD")
+    return (branch if code == 0 else "", str(git("rev-parse", "HEAD")))
+
+
+def restore_prev(prev_branch: str, prev_commit: str) -> None:
+    if prev_branch and git_ok(
+        "rev-parse", "--verify", "--quiet", f"refs/heads/{prev_branch}"
+    ):
+        git("switch", "-q", prev_branch, capture=False)
+    else:
+        git("switch", "-q", "--detach", prev_commit, capture=False)
+
+
+def delete_branch(name: str | None) -> None:
+    if not name:
+        return
+    subprocess.run(
+        ["git", "-C", str(REPO), "branch", "-D", name],
+        text=True,
+        capture_output=True,
+    )
+
+
+def build() -> None:
+    print("构建 dsh ...", flush=True)
+    run(["pnpm", "install", "--frozen-lockfile"], cwd=REPO)
+    run(["pnpm", "run", "build"], cwd=REPO)
+
+
+def probe() -> bool:
+    code: int | str = "000"
+    for _ in range(40):
+        time.sleep(1)
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{PORT}/",
+            headers={"Remote-User": "deploy-probe"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=2) as response:
+                code = response.status
+        except urllib.error.HTTPError as exc:
+            code = exc.code
+        except (urllib.error.URLError, OSError):
+            code = "000"
+        if code == 200:
+            print("dsh 已就绪：HTTP 200")
+            return True
+    print(f"dsh-deploy: 启动检查失败（HTTP {code}），日志尾部：", file=sys.stderr)
+    show_logs()
+    return False
+
+
+def start_and_probe(backup: str | None = None) -> None:
+    try:
+        start_service()
+    except DeployError:
+        show_logs()
+        suffix = f"；上一版 deploy：{backup}" if backup else ""
+        raise DeployError(f"启动 {SERVICE} 失败{suffix}")
+    if not probe():
+        suffix = f"；上一版 deploy：{backup}" if backup else ""
+        raise DeployError(f"启动检查失败{suffix}")
+
+
+def commit_deploy(tmp: str) -> str | None:
+    """把现 deploy 备份、tmp 改名为 deploy；返回备份名。"""
+    backup: str | None = None
+    if git_ok("rev-parse", "--verify", "--quiet", f"refs/heads/{DEPLOY}"):
+        backup = f"deploy-backup-{time.strftime('%Y%m%d-%H%M%S')}"
+        if git_ok("rev-parse", "--verify", "--quiet", f"refs/heads/{backup}"):
+            backup = f"{backup}-{random.randint(0, 99999)}"
+        git("branch", "-m", DEPLOY, backup, capture=False)
+        print(f"旧 deploy 已备份为 {backup}")
+    git("branch", "-m", tmp, DEPLOY, capture=False)
+    print(f"deploy -> {git('rev-parse', '--short', DEPLOY)}")
+    return backup
+
+
+def recovery_command() -> str:
+    if MANAGER == "launchd":
+        return (
+            f"  cd {REPO} && pnpm run build && "
+            f"launchctl kickstart -k gui/{os.getuid()}/{SERVICE}"
+        )
+    return f"  cd {REPO} && pnpm run build && systemctl --user start {SERVICE}"
+
+
+def main(argv: list[str] | None = None) -> int:
+    configure_user_bus()
+    if MANAGER not in {"launchd", "systemd"}:
+        raise DeployError(
+            f"不支持的服务管理方式：{MANAGER}（DSH_SERVICE_MANAGER=launchd|systemd）"
+        )
+
+    parser = argparse.ArgumentParser(
+        prog="dsh-deploy",
+        description="按清单合成 deploy 分支，并构建/重启 dsh。",
+    )
+    parser.add_argument(
+        "--merge-only",
+        action="store_true",
+        help="只合成 deploy；不构建、不改变服务状态（服务运行中会拒绝）",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="合成结果没变化时也重新构建并重启",
+    )
+    parser.add_argument(
+        "--check",
+        action="store_true",
+        help="只做前置检查并打印计划，不做任何修改",
+    )
+    args = parser.parse_args(argv)
+
+    if not REPO.is_dir():
+        raise DeployError(f"不是 git 仓库：{REPO}（用 DSH_REPO 指定）")
+    if not git_ok("rev-parse", "--git-dir"):
+        raise DeployError(f"不是 git 仓库：{REPO}（用 DSH_REPO 指定）")
+    if not LIST.is_file():
+        raise DeployError(f"缺少清单：{LIST}")
+
+    base, branches = read_list(LIST)
+
+    if not args.merge_only:
+        check_toolchain()
+
+    check_worktree()
+    check_refs(base, branches)
+    print_plan(base, branches)
+
+    if args.check:
+        print("检查通过（--check 不做任何修改）")
+        return 0
+
+    if args.merge_only and service_active():
+        if MANAGER == "launchd":
+            hint = f"launchctl bootout gui/{os.getuid()}/{SERVICE}"
+        else:
+            hint = f"systemctl --user stop {SERVICE}"
+        raise DeployError(
+            f"{SERVICE} 正在运行；--merge-only 会切换工作树，请先 {hint}"
+        )
+
+    prev_branch, prev_commit = snapshot_head()
+    prev_label = prev_branch or prev_commit[:12]
+    stopped_by_us = False
+
+    if MANAGER == "systemd" and service_active():
+        stopped_by_us = stop_service()
+    elif MANAGER == "launchd" and service_active():
+        print(
+            f"提示：macOS 下 {SERVICE} 在构建期间保持运行（沿用原行为）；"
+            "构建会更新工作树和 dist。",
+            file=sys.stderr,
+        )
+
+    tmp = f"deploy-next-{time.strftime('%Y%m%d-%H%M%S')}"
+    if git_ok("rev-parse", "--verify", "--quiet", f"refs/heads/{tmp}"):
+        tmp = f"{tmp}-{random.randint(0, 99999)}"
+    active_tmp: str | None = tmp
+    committed = False
+
+    try:
+        print(f"从 {base} 合成到临时分支 {tmp}")
+        git("switch", "-q", "-c", tmp, base, capture=False)
+        for branch in branches:
+            print(f"合并：{branch}", flush=True)
+            code = git(
+                "merge", "--no-ff", "-m", f"deploy: include {branch}", branch,
+                check=False, capture=False,
+            )
+            if code != 0:
+                git("merge", "--abort", check=False, capture=False)
+                restore_prev(prev_branch, prev_commit)
+                if stopped_by_us:
+                    start_service()
+                raise DeployError(
+                    f"合并 {branch} 失败；来源分支可能需要先 rebase 到 {base}"
+                )
+
+        deploy_exists = git_ok(
+            "rev-parse", "--verify", "--quiet", f"refs/heads/{DEPLOY}"
+        )
+        base_ancestor = False
+        if deploy_exists:
+            base_ancestor = (
+                git(
+                    "merge-base", "--is-ancestor", base, DEPLOY,
+                    check=False, capture=False,
+                )
+                == 0
+            )
+        same = False
+        if deploy_exists:
+            same = (
+                git("diff", "--quiet", DEPLOY, tmp, check=False, capture=False) == 0
+            )
+
+        if same and base_ancestor:
+            git("switch", "-q", DEPLOY, capture=False)
+            delete_branch(tmp)
+            active_tmp = None
+            if not args.force:
+                print(
+                    f"deploy 已是清单的最新合成"
+                    f"（{git('rev-parse', '--short', DEPLOY)}），无需部署。"
+                )
+                if stopped_by_us:
+                    start_service()
+                return 0
+            if args.merge_only:
+                print(
+                    f"deploy 已是清单的最新合成"
+                    f"（{git('rev-parse', '--short', DEPLOY)}）；--merge-only 不构建。"
+                )
+                return 0
+            try:
+                build()
+            except DeployError:
+                print(
+                    f"dsh-deploy: 构建失败，deploy 未变动；{SERVICE} 保持停止。",
+                    file=sys.stderr,
+                )
+                return 1
+            start_and_probe()
+            return 0
+
+        if not args.merge_only:
+            try:
+                build()
+            except DeployError:
+                restore_prev(prev_branch, prev_commit)
+                if MANAGER == "launchd":
+                    print(
+                        f"dsh-deploy: 构建失败，已回到 {prev_label}；"
+                        f"{SERVICE} 未停，dist 可能已被覆盖，请恢复后重新构建。",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(
+                        f"dsh-deploy: 构建失败，已回到 {prev_label}；"
+                        f"{SERVICE} 保持停止。",
+                        file=sys.stderr,
+                    )
+                print("恢复旧版：", file=sys.stderr)
+                print(recovery_command(), file=sys.stderr)
+                return 1
+
+        backup = commit_deploy(tmp)
+        active_tmp = None
+        committed = True
+
+        if args.merge_only:
+            print(
+                "仅更新 deploy 分支：未构建、未改变服务状态；"
+                f"完整部署前不要启动 {SERVICE}。"
+            )
+            return 0
+
+        start_and_probe(backup)
+        if backup:
+            print(f"上一版 deploy：{backup}")
+        git(
+            "log", "--graph", "--oneline", "-n", str(len(branches) + 2), DEPLOY,
+            capture=False,
+        )
+        return 0
+
+    except KeyboardInterrupt:
+        if not committed:
+            subprocess.run(
+                ["git", "-C", str(REPO), "merge", "--abort"],
+                text=True, capture_output=True,
+            )
+            try:
+                restore_prev(prev_branch, prev_commit)
+            except DeployError:
+                pass
+            if MANAGER == "systemd":
+                print(
+                    f"dsh-deploy: 已中断；工作树已恢复到 {prev_label}，"
+                    f"{SERVICE} 保持停止。",
+                    file=sys.stderr,
+                )
+            else:
+                print(
+                    f"dsh-deploy: 已中断；工作树已恢复到 {prev_label}，"
+                    f"{SERVICE} 状态未改动。",
+                    file=sys.stderr,
+                )
+        else:
+            print(
+                "dsh-deploy: 已中断；deploy 已更新，请检查服务状态。",
+                file=sys.stderr,
+            )
+        return 130
+    finally:
+        delete_branch(active_tmp)
+
+
+def cli() -> int:
+    try:
+        return main()
+    except DeployError as exc:
+        print(f"dsh-deploy: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(cli())
