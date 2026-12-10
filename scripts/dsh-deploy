@@ -14,6 +14,9 @@
 
 `--merge-only` 只合成分支，不构建、不改变服务状态；服务运行中会拒绝执行，
 因为 `git switch` 会切换工作树内容。脚本不执行 `git fetch`。
+
+部署目标由必需的 `DSH_REPO` 指定：可写在脚本旁的 `dsh-deploy.env`
+（`KEY=VALUE` 行，已存在的环境变量优先），或用环境变量提供。
 """
 
 from __future__ import annotations
@@ -33,21 +36,40 @@ import urllib.request
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
-
-
-def _default_repo() -> Path:
-    """脚本所在仓库的根目录；兼容普通 clone 与 git worktree。"""
-    result = subprocess.run(
-        ["git", "-C", str(SCRIPT_DIR), "rev-parse", "--show-toplevel"],
-        text=True,
-        capture_output=True,
+ENV_FILE = Path(
+    os.path.expanduser(
+        os.environ.get("DSH_DEPLOY_ENV", str(SCRIPT_DIR / "dsh-deploy.env"))
     )
-    if result.returncode == 0 and result.stdout.strip():
-        return Path(result.stdout.strip())
-    return SCRIPT_DIR.parent
+)
 
 
-REPO = Path(os.environ.get("DSH_REPO", str(_default_repo())))
+class DeployError(Exception):
+    """部署前置检查或执行失败。"""
+
+
+def load_env_file(path: Path) -> None:
+    """加载 KEY=VALUE 形式的 .env；已存在的环境变量优先。"""
+    if not path.is_file():
+        return
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[7:].lstrip()
+        key, separator, value = line.partition("=")
+        key = key.strip()
+        if not separator or not key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        os.environ.setdefault(key, value)
+
+
+load_env_file(ENV_FILE)
+
+REPO: Path | None = None
 LIST = Path(os.environ.get("DSH_DEPLOY_LIST", str(SCRIPT_DIR / "dsh-deploy-branches.txt")))
 DEPLOY = os.environ.get("DSH_DEPLOY_BRANCH", "deploy")
 PORT = int(os.environ.get("DSH_PORT", "3080"))
@@ -118,6 +140,28 @@ def git_query(*args: str) -> tuple[int, str]:
 
 def git_ok(*args: str) -> bool:
     return git_query(*args)[0] == 0
+
+
+def resolve_repo() -> Path:
+    """读取必需的 DSH_REPO，并确认它是一个 git 仓库。"""
+    raw = os.environ.get("DSH_REPO", "").strip()
+    if not raw:
+        raise DeployError(
+            "缺少 DSH_REPO。\n"
+            f"在 {ENV_FILE} 写一行 DSH_REPO=~/Codes/deepseek-harness，"
+            "或用环境变量提供。"
+        )
+    path = Path(os.path.expanduser(raw)).resolve()
+    result = subprocess.run(
+        ["git", "-C", str(path), "rev-parse", "--git-dir"],
+        text=True,
+        capture_output=True,
+    )
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout or "").strip()
+        suffix = f"：{detail}" if detail else ""
+        raise DeployError(f"DSH_REPO 不是 git 仓库：{path}{suffix}")
+    return path
 
 
 def port_open() -> bool:
@@ -395,10 +439,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    if not REPO.is_dir():
-        raise DeployError(f"不是 git 仓库：{REPO}（用 DSH_REPO 指定）")
-    if not git_ok("rev-parse", "--git-dir"):
-        raise DeployError(f"不是 git 仓库：{REPO}（用 DSH_REPO 指定）")
+    global REPO
+    REPO = resolve_repo()
     if not LIST.is_file():
         raise DeployError(f"缺少清单：{LIST}")
 
