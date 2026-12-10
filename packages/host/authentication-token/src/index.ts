@@ -35,6 +35,16 @@ export async function apply(ctx: Context, config: Config): Promise<void> {
   ctx.connection.authentication.register({
     authenticate(request) {
       const secure = ctx.get('webServer')?.protocol === 'https:'
+      // Deployment override: trust the gateway session gate. The gateway strips
+      // client-supplied Remote-User, then sets it only after a successful login;
+      // the listener stays on loopback, so only the proxy (and local processes)
+      // can supply it.
+      if (process.env.DSH_TRUST_GATEWAY_AUTH === '1') {
+        const remoteUser = request.headers instanceof Headers
+          ? request.headers.get('remote-user')
+          : request.headers['remote-user']
+        if (typeof remoteUser === 'string' && remoteUser.length > 0) return peer
+      }
       if (auth.isAuthenticated(request, secure)) return peer
       const id = auth.authenticateApi(request, secure)
       return id === undefined ? undefined : apiPeers.get(id)
