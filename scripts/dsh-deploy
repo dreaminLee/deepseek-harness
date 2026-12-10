@@ -19,6 +19,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import platform
 import random
@@ -50,7 +51,6 @@ REPO = Path(os.environ.get("DSH_REPO", str(_default_repo())))
 LIST = Path(os.environ.get("DSH_DEPLOY_LIST", str(SCRIPT_DIR / "dsh-deploy-branches.txt")))
 DEPLOY = os.environ.get("DSH_DEPLOY_BRANCH", "deploy")
 PORT = int(os.environ.get("DSH_PORT", "3080"))
-PNPM_VERSION = "11.28.5"
 PLATFORM = platform.system()
 MANAGER = (
     os.environ.get("DSH_SERVICE_MANAGER")
@@ -185,6 +185,18 @@ def node_supported(version: str) -> bool:
     return major > 26
 
 
+def package_manager_version() -> str:
+    """读取 dsh 检出里 packageManager 声明的 pnpm 版本。"""
+    try:
+        manifest = json.loads((REPO / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise DeployError(f"无法读取 {REPO}/package.json：{exc}") from exc
+    name, _, version = str(manifest.get("packageManager", "")).partition("@")
+    if name != "pnpm" or not version:
+        raise DeployError("package.json 未声明 pnpm 的 packageManager 版本")
+    return version
+
+
 def check_toolchain() -> None:
     node = shutil.which("node")
     if node is None:
@@ -194,13 +206,15 @@ def check_toolchain() -> None:
         raise DeployError(
             f"Node 版本不满足要求（当前 {version}，需要 ^24.22.3 || >=26.13.1）"
         )
+    expected = package_manager_version()
     pnpm = shutil.which("pnpm")
     if pnpm is None:
-        raise DeployError(f"缺少 pnpm {PNPM_VERSION}：npm install -g pnpm@{PNPM_VERSION}")
-    actual = str(run([pnpm, "--version"], capture=True))
-    if actual != PNPM_VERSION:
+        raise DeployError(f"缺少 pnpm {expected}：npm install -g pnpm@{expected}")
+    # 在检出目录里询问版本，让 pnpm 按 packageManager 自动切换
+    actual = str(run([pnpm, "--version"], cwd=REPO, capture=True))
+    if actual != expected:
         raise DeployError(
-            f"需要 pnpm {PNPM_VERSION}（当前 {actual}）：npm install -g pnpm@{PNPM_VERSION}"
+            f"需要 pnpm {expected}（当前 {actual}）：npm install -g pnpm@{expected}"
         )
     print(f"node {version}，pnpm {actual}")
 
@@ -403,7 +417,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.merge_only and service_active():
         if MANAGER == "launchd":
-            hint = f"launchctl bootout gui/{os.getuid()}/{SERVICE}"
+            hint = (
+                f"launchctl bootout gui/{os.getuid()}/{SERVICE}，"
+                f"恢复用 launchctl bootstrap gui/{os.getuid()} "
+                f"~/Library/LaunchAgents/{SERVICE}.plist"
+            )
         else:
             hint = f"systemctl --user stop {SERVICE}"
         raise DeployError(
