@@ -1,0 +1,13 @@
+# dsh 部署合成清单
+#
+# dsh-deploy 按顺序把这些分支合并到 deploy；已经在 deploy 里的分支会自动跳过。
+# 改组成时改这里，不要直接改 deploy 分支上的业务代码。
+#
+# 第一行 `base <tag>` 是上游基线。base 不在 deploy 历史里时，脚本会从该 tag
+# 重建 deploy；否则在现有 deploy 上增量合并。
+
+base dsh-v0.2.3-alpha.4
+
+feat/session-deletion
+feat/gateway-auth
+fix/cua-native-swift-language-mode

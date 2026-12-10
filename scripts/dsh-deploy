@@ -1,0 +1,174 @@
+#!/bin/bash
+# 从 scripts/dsh-deploy-branches.txt 重新合成 deploy，再构建并重启 dsh。
+#
+# 每次都从清单的 base 重新合并全部分支；合并结果和现有 deploy 相同则不动，
+# 不同则先把旧 deploy 重命名为 deploy-backup-<时间戳>，再让 deploy 指向新合成。
+set -euo pipefail
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+REPO="${DSH_REPO:-$HOME/Codes/deepseek-harness}"
+LIST="${DSH_DEPLOY_LIST:-$HERE/dsh-deploy-branches.txt}"
+DEPLOY="${DSH_DEPLOY_BRANCH:-deploy}"
+LABEL="${DSH_LAUNCHD_LABEL:-dev.dsh.web}"
+PORT="${DSH_PORT:-3080}"
+LOG="$HOME/Library/Logs/deepseek-harness-web.log"
+
+merge_only=0
+force=0
+
+usage() {
+  cat <<'EOF'
+用法: dsh-deploy [--merge-only] [--force]
+
+  --merge-only  只更新 deploy 分支，不构建、不重启
+  --force       合并结果没变化时也重新构建并重启（不改写 deploy）
+
+环境变量: DSH_REPO DSH_DEPLOY_LIST DSH_DEPLOY_BRANCH DSH_LAUNCHD_LABEL DSH_PORT
+EOF
+}
+
+while (($# > 0)); do
+  case "$1" in
+    --merge-only) merge_only=1 ;;
+    --force) force=1 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "dsh-deploy: 未知参数 $1" >&2; usage >&2; exit 2 ;;
+  esac
+  shift
+done
+
+die() { echo "dsh-deploy: $*" >&2; exit 1; }
+gitq() { git -C "$REPO" "$@"; }
+
+[ -d "$REPO/.git" ] || die "不是 git 仓库：$REPO"
+[ -r "$LIST" ] || die "缺少清单：$LIST"
+
+base=""
+branches=()
+while IFS= read -r raw || [ -n "$raw" ]; do
+  line="${raw%%#*}"
+  line="${line#"${line%%[![:space:]]*}"}"
+  line="${line%"${line##*[![:space:]]}"}"
+  [ -n "$line" ] || continue
+  case "$line" in
+    base\ *) base="${line#base }"; base="${base//[[:space:]]/}" ;;
+    *) branches+=("$line") ;;
+  esac
+done < "$LIST"
+
+[ -n "$base" ] || die "清单缺少 base 行"
+[ "${#branches[@]}" -gt 0 ] || die "清单没有待合并分支"
+gitq rev-parse --verify --quiet "$base^{commit}" >/dev/null || die "base 不存在：$base"
+for b in "${branches[@]}"; do
+  gitq rev-parse --verify --quiet "$b^{commit}" >/dev/null || die "分支不存在：$b"
+done
+
+# 任何未提交变更（含未跟踪、非忽略文件）都直接拒绝
+dirty="$(gitq status --porcelain)"
+[ -z "$dirty" ] || {
+  echo "dsh-deploy: 工作树有未提交改动，先提交或清理：" >&2
+  printf '%s\n' "$dirty" >&2
+  exit 1
+}
+for state in MERGE_HEAD CHERRY_PICK_HEAD REBASE_HEAD; do
+  state_path="$(gitq rev-parse --git-path "$state")"
+  case "$state_path" in /*) ;; *) state_path="$REPO/$state_path" ;; esac
+  [ -e "$state_path" ] && die "仓库处于未完成的 $state 状态"
+done
+
+deploy_exists=0
+base_ancestor=0
+if gitq rev-parse --verify --quiet "refs/heads/$DEPLOY" >/dev/null; then
+  deploy_exists=1
+  if gitq merge-base --is-ancestor "$base" "$DEPLOY"; then
+    base_ancestor=1
+  fi
+fi
+
+tmp="deploy-next-$(date +%Y%m%d-%H%M%S)"
+trap 'gitq branch -D "$tmp" >/dev/null 2>&1 || true' EXIT
+echo "从 $base 合成到临时分支 $tmp"
+gitq switch -q -c "$tmp" "$base"
+for b in "${branches[@]}"; do
+  echo "合并：$b"
+  if ! gitq merge --no-ff -m "deploy: include $b" "$b"; then
+    gitq merge --abort >/dev/null 2>&1 || true
+    gitq switch -q --detach "$base"
+    die "合并 $b 失败；来源分支可能需要先 rebase 到 $base"
+  fi
+done
+
+same=0
+if [ "$deploy_exists" -eq 1 ] && gitq diff --quiet "$DEPLOY" "$tmp"; then
+  same=1
+fi
+
+build() {
+  echo "构建 dsh ..."
+  ( cd "$REPO" && pnpm install && pnpm run build )
+}
+
+restart() {
+  local before pid code i
+  before="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | head -1 || true)"
+  echo "重启 $LABEL ..."
+  launchctl kickstart -k "gui/$(id -u)/$LABEL"
+  pid=""; code=""
+  for ((i = 0; i < 40; i++)); do
+    sleep 1
+    pid="$(lsof -nP -iTCP:"$PORT" -sTCP:LISTEN -t 2>/dev/null | head -1 || true)"
+    [ -n "$pid" ] && [ "$pid" != "$before" ] || continue
+    code="$(curl -s -o /dev/null -w '%{http_code}' -H 'Remote-User: deploy-probe' "http://127.0.0.1:$PORT/" || true)"
+    [ "$code" = "200" ] && break
+  done
+  if [ "$code" != "200" ]; then
+    echo "dsh-deploy: 启动检查失败（HTTP ${code:-000}），日志尾部：" >&2
+    tail -n 30 "$LOG" >&2 || true
+    return 1
+  fi
+  echo "dsh 已重启：pid $pid，HTTP 200"
+}
+
+if [ "$same" -eq 1 ] && [ "$base_ancestor" -eq 1 ]; then
+  # 合成结果与现有 deploy 一致：不改分支
+  gitq switch -q "$DEPLOY"
+  gitq branch -D "$tmp" >/dev/null
+  tmp=""
+  if [ "$force" -eq 0 ] || [ "$merge_only" -eq 1 ]; then
+    echo "deploy 已是清单的最新合成（$(gitq rev-parse --short "$DEPLOY")），无需部署；用 --force 可强制重建重启。"
+    exit 0
+  fi
+  if ! build; then
+    die "构建失败"
+  fi
+  restart
+  exit 0
+fi
+
+if [ "$merge_only" -eq 0 ]; then
+  if ! build; then
+    gitq switch -q --detach "$base"
+    die "构建失败，deploy 未变动"
+  fi
+fi
+
+backup=""
+if [ "$deploy_exists" -eq 1 ]; then
+  backup="deploy-backup-$(date +%Y%m%d-%H%M%S)"
+  gitq rev-parse --verify --quiet "refs/heads/$backup" >/dev/null && backup="$backup-$RANDOM"
+  gitq branch -m "$DEPLOY" "$backup"
+  echo "旧 deploy 已备份为 $backup"
+fi
+
+gitq branch -m "$tmp" "$DEPLOY"
+tmp=""
+echo "deploy -> $(gitq rev-parse --short "$DEPLOY")"
+
+if [ "$merge_only" -eq 0 ]; then
+  restart
+fi
+
+if [ -n "$backup" ]; then
+  echo "上一版 deploy：$backup"
+fi
+gitq log --graph --oneline -n "$(( ${#branches[@]} + 2 ))" "$DEPLOY"
