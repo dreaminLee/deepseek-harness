@@ -6,7 +6,7 @@
 # 第一行 `base <tag>` 是上游基线。base 不在 deploy 历史里时，脚本会从该 tag
 # 重建 deploy；否则在现有 deploy 上增量合并。这里固定为上游 master 的提交。
 
-base 5cbf6b8d614020bb10f4c1343b0f26c61a40767f
+base 9e7a0955611d0ce6ad198b8b750cbb90ee1d120b
 
 feat/session-deletion
 feat/gateway-auth
